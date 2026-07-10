@@ -4,6 +4,12 @@ import tailwindcss from "@tailwindcss/vite";
 import path from "path";
 
 const BACKEND = process.env.HERMES_DASHBOARD_URL ?? "http://127.0.0.1:9119";
+const ASSET_BASE_PATH = (
+  process.env.HERMES_WEB_ASSET_BASE_PATH ??
+  process.env.HERMES_WEB_BASE_PATH ??
+  "/"
+).replace(/\/?$/, "/");
+const OUT_DIR = process.env.HERMES_WEB_OUT_DIR ?? "../hermes_cli/web_dist";
 
 /**
  * In production the Python `hermes dashboard` server injects a one-shot
@@ -58,6 +64,7 @@ function hermesDevToken(): Plugin {
 }
 
 export default defineConfig({
+  base: ASSET_BASE_PATH,
   plugins: [react(), tailwindcss(), hermesDevToken()],
   resolve: {
     alias: {
@@ -84,7 +91,8 @@ export default defineConfig({
     ],
   },
   build: {
-    outDir: "../hermes_cli/web_dist",
+    manifest: true,
+    outDir: OUT_DIR,
     emptyOutDir: true,
   },
   server: {
@@ -93,10 +101,19 @@ export default defineConfig({
         target: BACKEND,
         ws: true,
       },
+      "/apps/agent/api": {
+        target: BACKEND,
+        ws: true,
+        rewrite: (p) => p.replace(/^\/apps\/agent/, ""),
+      },
       // Same host as `hermes dashboard` must serve these; Vite has no
       // dashboard-plugins/* files, so without this, plugin scripts 404
       // or receive index.html in dev.
       "/dashboard-plugins": BACKEND,
+      "/apps/agent/dashboard-plugins": {
+        target: BACKEND,
+        rewrite: (p) => p.replace(/^\/apps\/agent/, ""),
+      },
     },
   },
 });

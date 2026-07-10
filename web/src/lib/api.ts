@@ -19,6 +19,10 @@ function readBasePath(): string {
 export const HERMES_BASE_PATH = readBasePath();
 const BASE = HERMES_BASE_PATH;
 
+function withBasePath(path: string): string {
+  return `${BASE}${path}`;
+}
+
 import type { DashboardTheme } from "@/themes/types";
 
 // Ephemeral session token for protected endpoints.
@@ -336,7 +340,7 @@ export const api = {
       // /auth/logout returns 302 → /login. Follow that with a full-page
       // navigation rather than letting fetch() opaquely consume the
       // redirect — the SPA needs to leave the protected area.
-      window.location.assign("/login");
+      window.location.assign(withBasePath("/login"));
       return r;
     }),
   getSessions: (
@@ -402,7 +406,9 @@ export const api = {
   getSessionStats: (profile = getManagementProfile()) =>
     fetchJSON<SessionStoreStats>(appendProfileParam("/api/sessions/stats", profile)),
   exportSessionUrl: (id: string, profile = getManagementProfile()) =>
-    appendProfileParam(`/api/sessions/${encodeURIComponent(id)}/export`, profile),
+    withBasePath(
+      appendProfileParam(`/api/sessions/${encodeURIComponent(id)}/export`, profile),
+    ),
   pruneSessions: (
     older_than_days: number,
     source?: string,

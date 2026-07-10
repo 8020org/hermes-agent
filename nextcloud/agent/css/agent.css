@@ -1,0 +1,98 @@
+#content.app-agent,
+#content-vue.app-agent,
+.app-agent #app-content,
+.app-agent #app-content-vue {
+    width: 100% !important;
+    height: calc(100vh - var(--header-height, 50px)) !important;
+    min-height: calc(100vh - var(--header-height, 50px)) !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: hidden !important;
+}
+
+#content.app-agent {
+    position: fixed !important;
+    inset: var(--header-height, 50px) 0 0 0 !important;
+    height: auto !important;
+    min-height: 0 !important;
+}
+
+#content.app-agent,
+#content-vue.app-agent,
+.app-agent #app-content,
+.app-agent #app-content-vue {
+    display: block !important;
+}
+
+#content.app-agent > .hidden-visually {
+    display: none !important;
+}
+
+#content.app-agent #root.agent-root {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    max-height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+}
+
+#content.app-agent #root.agent-root > * {
+    width: 100%;
+    height: 100% !important;
+    min-height: 0 !important;
+    max-height: 100% !important;
+}
+
+@supports (height: 100dvh) {
+    #content.app-agent {
+        height: auto !important;
+    }
+}
+
+.agent-app {
+    min-height: calc(100vh - 50px);
+    display: grid;
+    place-items: center;
+    padding: 32px;
+    box-sizing: border-box;
+    color: var(--color-main-text);
+    background: var(--color-main-background);
+}
+
+.agent-placeholder {
+    max-width: 760px;
+    width: min(100%, 760px);
+}
+
+.agent-eyebrow {
+    margin: 0 0 8px;
+    color: var(--color-text-maxcontrast);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0;
+    text-transform: uppercase;
+}
+
+.agent-placeholder h1 {
+    margin: 0 0 12px;
+    font-size: 32px;
+    line-height: 1.15;
+}
+
+.agent-placeholder p {
+    margin: 0;
+    max-width: 620px;
+    color: var(--color-text-maxcontrast);
+    font-size: 15px;
+    line-height: 1.55;
+}
+
+.agent-placeholder code {
+    padding: 2px 5px;
+    border: 1px solid var(--color-border);
+    border-radius: 4px;
+    background: var(--color-background-dark);
+    color: var(--color-main-text);
+}

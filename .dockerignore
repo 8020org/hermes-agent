@@ -72,6 +72,8 @@ runtime/
 apps/
 !apps/shared/
 !apps/shared/**
+!apps/agent-bridge/
+!apps/agent-bridge/**
 
 # Test suite — not shipped in production images
 tests/

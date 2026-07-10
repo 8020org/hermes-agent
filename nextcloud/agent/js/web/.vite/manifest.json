@@ -1,0 +1,63 @@
+{
+  "index.html": {
+    "file": "assets/index-ZdlcV3f9.js",
+    "name": "index",
+    "src": "index.html",
+    "isEntry": true,
+    "css": [
+      "assets/index-CMEuHxEu.css"
+    ],
+    "assets": [
+      "assets/Collapse-Regular-DysayoTY.woff2",
+      "assets/Collapse-Bold-mgICk9-_.woff2",
+      "assets/RulesCompressed-Regular-BSXFyF4x.woff2",
+      "assets/RulesCompressed-Medium-CA76_CrB.woff2",
+      "assets/RulesExpanded-Regular-l8uVympt.woff2",
+      "assets/RulesExpanded-Bold-DZA7s8Pa.woff2",
+      "assets/Mondwest-Regular-CWscgue7.woff2",
+      "assets/JetBrainsMono-Regular-CA-Os4ii.woff2",
+      "assets/JetBrainsMono-Bold-CUogYd9I.woff2",
+      "assets/JetBrainsMono-Italic-LIR7wr3B.woff2"
+    ]
+  },
+  "node_modules/@nous-research/ui/dist/fonts/Collapse-Bold.woff2": {
+    "file": "assets/Collapse-Bold-mgICk9-_.woff2",
+    "src": "node_modules/@nous-research/ui/dist/fonts/Collapse-Bold.woff2"
+  },
+  "node_modules/@nous-research/ui/dist/fonts/Collapse-Regular.woff2": {
+    "file": "assets/Collapse-Regular-DysayoTY.woff2",
+    "src": "node_modules/@nous-research/ui/dist/fonts/Collapse-Regular.woff2"
+  },
+  "node_modules/@nous-research/ui/dist/fonts/Mondwest-Regular.woff2": {
+    "file": "assets/Mondwest-Regular-CWscgue7.woff2",
+    "src": "node_modules/@nous-research/ui/dist/fonts/Mondwest-Regular.woff2"
+  },
+  "node_modules/@nous-research/ui/dist/fonts/RulesCompressed-Medium.woff2": {
+    "file": "assets/RulesCompressed-Medium-CA76_CrB.woff2",
+    "src": "node_modules/@nous-research/ui/dist/fonts/RulesCompressed-Medium.woff2"
+  },
+  "node_modules/@nous-research/ui/dist/fonts/RulesCompressed-Regular.woff2": {
+    "file": "assets/RulesCompressed-Regular-BSXFyF4x.woff2",
+    "src": "node_modules/@nous-research/ui/dist/fonts/RulesCompressed-Regular.woff2"
+  },
+  "node_modules/@nous-research/ui/dist/fonts/RulesExpanded-Bold.woff2": {
+    "file": "assets/RulesExpanded-Bold-DZA7s8Pa.woff2",
+    "src": "node_modules/@nous-research/ui/dist/fonts/RulesExpanded-Bold.woff2"
+  },
+  "node_modules/@nous-research/ui/dist/fonts/RulesExpanded-Regular.woff2": {
+    "file": "assets/RulesExpanded-Regular-l8uVympt.woff2",
+    "src": "node_modules/@nous-research/ui/dist/fonts/RulesExpanded-Regular.woff2"
+  },
+  "public/fonts-terminal/JetBrainsMono-Bold.woff2": {
+    "file": "assets/JetBrainsMono-Bold-CUogYd9I.woff2",
+    "src": "public/fonts-terminal/JetBrainsMono-Bold.woff2"
+  },
+  "public/fonts-terminal/JetBrainsMono-Italic.woff2": {
+    "file": "assets/JetBrainsMono-Italic-LIR7wr3B.woff2",
+    "src": "public/fonts-terminal/JetBrainsMono-Italic.woff2"
+  },
+  "public/fonts-terminal/JetBrainsMono-Regular.woff2": {
+    "file": "assets/JetBrainsMono-Regular-CA-Os4ii.woff2",
+    "src": "public/fonts-terminal/JetBrainsMono-Regular.woff2"
+  }
+}

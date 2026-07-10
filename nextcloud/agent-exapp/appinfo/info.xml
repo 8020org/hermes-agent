@@ -1,0 +1,111 @@
+<?xml version="1.0"?>
+<info xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:noNamespaceSchemaLocation="https://apps.nextcloud.com/schema/apps/info.xsd">
+    <id>agent_backend</id>
+    <name>Agent ExApp Backend</name>
+    <summary>External App scaffold for the Agent runtime and web product.</summary>
+    <description><![CDATA[
+        AppAPI/HaRP package scaffold for running the Agent fork as a Nextcloud External App.
+
+        This first package intentionally coexists with the transitional PHP wrapper at nextcloud/agent.
+        Later slices move the full Agent runtime, web UI, session adapter, and Nextcloud-aware tools
+        behind this External App package so /apps/agent can be served by AppAPI/HaRP rather than a PHP proxy.
+    ]]></description>
+    <version>0.1.1</version>
+    <licence>MIT</licence>
+    <author>8020</author>
+    <namespace>AgentBackend</namespace>
+    <category>ai</category>
+    <category>tools</category>
+    <dependencies>
+        <nextcloud min-version="32" max-version="35"/>
+    </dependencies>
+    <external-app>
+        <docker-install>
+            <registry>localhost</registry>
+            <image>8020-agent-backend</image>
+            <image-tag>20260709-route-parity</image-tag>
+        </docker-install>
+        <environment-variables>
+            <variable>
+                <name>AGENT_PUBLIC_BASE_PATH</name>
+                <display-name>Public base path</display-name>
+                <description>Browser-facing route prefix used when proxying the agent web UI.</description>
+                <default>/apps/agent</default>
+            </variable>
+            <variable>
+                <name>AGENT_RUNTIME_URL</name>
+                <display-name>Runtime URL</display-name>
+                <description>Internal URL for the private agent web runtime.</description>
+                <default>http://hermes:9119</default>
+            </variable>
+            <variable>
+                <name>AGENT_RUNTIME_AUTH_MODE</name>
+                <display-name>Runtime auth mode</display-name>
+                <description>Authentication mode used when the ExApp talks to the private runtime.</description>
+                <default>basic</default>
+            </variable>
+            <variable>
+                <name>AGENT_RUNTIME_BASIC_AUTH_USERNAME</name>
+                <display-name>Runtime basic auth username</display-name>
+                <description>Server-side username for private runtime login.</description>
+            </variable>
+            <variable>
+                <name>AGENT_RUNTIME_BASIC_AUTH_PASSWORD_FILE</name>
+                <display-name>Runtime basic auth password file</display-name>
+                <description>Container path to the private runtime password file.</description>
+            </variable>
+            <variable>
+                <name>AGENT_RUNTIME_BASIC_AUTH_PASSWORD</name>
+                <display-name>Runtime basic auth password</display-name>
+                <description>Server-side password for private runtime login.</description>
+            </variable>
+            <variable>
+                <name>AGENT_BRIDGE_URL</name>
+                <display-name>Bridge URL</display-name>
+                <description>Internal URL for the WebSocket-capable bridge.</description>
+                <default>http://agent-bridge:8026</default>
+            </variable>
+            <variable>
+                <name>AGENT_BRIDGE_INTERNAL_TOKEN_FILE</name>
+                <display-name>Bridge token file</display-name>
+                <description>Container path to the bridge bearer token file.</description>
+            </variable>
+            <variable>
+                <name>AGENT_BRIDGE_INTERNAL_TOKEN</name>
+                <display-name>Bridge token</display-name>
+                <description>Server-side bearer token for bridge API calls.</description>
+            </variable>
+        </environment-variables>
+        <routes>
+            <route>
+                <url>heartbeat</url>
+                <verb>GET</verb>
+                <access_level>PUBLIC</access_level>
+                <headers_to_exclude>[]</headers_to_exclude>
+                <bruteforce_protection>[]</bruteforce_protection>
+            </route>
+            <route>
+                <url>health</url>
+                <verb>GET</verb>
+                <access_level>USER</access_level>
+                <headers_to_exclude>[]</headers_to_exclude>
+                <bruteforce_protection>[]</bruteforce_protection>
+            </route>
+            <route>
+                <url>api/.*</url>
+                <verb>GET,POST,PUT,PATCH,DELETE</verb>
+                <access_level>USER</access_level>
+                <headers_to_exclude>[]</headers_to_exclude>
+                <bruteforce_protection>[401,500]</bruteforce_protection>
+            </route>
+            <route>
+                <url>.*</url>
+                <verb>GET,POST,PUT,PATCH,DELETE</verb>
+                <access_level>USER</access_level>
+                <headers_to_exclude>[]</headers_to_exclude>
+                <bruteforce_protection>[401,500]</bruteforce_protection>
+            </route>
+        </routes>
+    </external-app>
+</info>
