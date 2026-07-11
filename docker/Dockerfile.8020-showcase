@@ -14,5 +14,5 @@ RUN printf '%s\n' "${HERMES_GIT_SHA}" > /opt/hermes/.hermes_build_sha \
     && printf '%s\n' "${HERMES_UPSTREAM_SHA}" > /opt/hermes/.hermes_upstream_sha
 
 LABEL org.opencontainers.image.revision="${HERMES_GIT_SHA}" \
-      de.georghans.8020.upstream-revision="${HERMES_UPSTREAM_SHA}" \
+      de.8020.hermes.upstream="${HERMES_UPSTREAM_SHA}" \
       de.georghans.8020.profile="showcase"
