@@ -75,6 +75,12 @@ _UNTRUSTED_ACTOR_FIELDS = frozenset(
     }
 )
 
+_FILES_WEBHOOK_URI = "/events/files"
+_FILES_WEBHOOK_EVENTS = (
+    r"OCP\Files\Events\Node\NodeCreatedEvent",
+    r"OCP\Files\Events\Node\NodeWrittenEvent",
+)
+
 
 def _has_nextcloud_app_config() -> bool:
     return any(
@@ -88,7 +94,86 @@ def _has_nextcloud_app_config() -> bool:
     )
 
 
+def _ocs_payload(value: Any) -> Any:
+    if isinstance(value, dict) and isinstance(value.get("ocs"), dict):
+        return value["ocs"].get("data")
+    return value
+
+
+async def _reconcile_files_webhooks(nc: Any) -> None:
+    """Ensure the ExApp owns the two native Files webhook registrations.
+
+    Creating these registrations through the AppAPI-authenticated client is
+    important: Nextcloud then records ``agent_backend`` as their owner and
+    dispatches callbacks through ``PublicFunctions::exAppRequest``.  That hop
+    supplies the signed actor consumed by :func:`files_source_event`.
+    """
+    owner_uid = _automation_owner_uid()
+    if not _NEXTCLOUD_UID_RE.fullmatch(owner_uid):
+        raise RuntimeError("Nextcloud source-event owner is not configured")
+
+    raw = await nc.ocs(
+        "GET",
+        "/ocs/v2.php/apps/webhook_listeners/api/v1/webhooks",
+        params={"uri": _FILES_WEBHOOK_URI},
+    )
+    listeners = _ocs_payload(raw)
+    if not isinstance(listeners, list):
+        raise RuntimeError("Nextcloud returned an invalid webhook-list response")
+
+    expected_filter = {
+        "event.node.path": rf"/^\/{re.escape(owner_uid)}\/files\/8020\/Eingang\//"
+    }
+    owned_by_event: dict[str, list[dict[str, Any]]] = {
+        event: [] for event in _FILES_WEBHOOK_EVENTS
+    }
+    for listener in listeners:
+        if (
+            isinstance(listener, dict)
+            and listener.get("appId") == APP_ID
+            and listener.get("event") in owned_by_event
+        ):
+            owned_by_event[listener["event"]].append(listener)
+
+    for event, existing in owned_by_event.items():
+        desired = {
+            "httpMethod": "POST",
+            "uri": _FILES_WEBHOOK_URI,
+            "event": event,
+            "eventFilter": expected_filter,
+            "userIdFilter": owner_uid,
+            "headers": {},
+            "authMethod": "none",
+            "authData": {},
+            "tokenNeeded": None,
+        }
+        exact = [
+            item
+            for item in existing
+            if item.get("httpMethod") == "POST"
+            and item.get("eventFilter") == expected_filter
+            and item.get("userIdFilter") == owner_uid
+        ]
+        if not exact:
+            await nc.ocs(
+                "POST",
+                "/ocs/v2.php/apps/webhook_listeners/api/v1/webhooks",
+                json=desired,
+            )
+            continue
+        # Keep setup idempotent if a previous enable attempt was interrupted.
+        for duplicate in exact[1:]:
+            listener_id = duplicate.get("id")
+            if isinstance(listener_id, int) and listener_id > 0:
+                await nc.ocs(
+                    "DELETE",
+                    f"/ocs/v2.php/apps/webhook_listeners/api/v1/webhooks/{listener_id}",
+                )
+
+
 async def enabled_handler(enabled: bool, nc: Any) -> str:
+    if enabled:
+        await _reconcile_files_webhooks(nc)
     if LogLvl is not None and hasattr(nc, "log"):
         await nc.log(LogLvl.INFO, f"{APP_NAME} enabled={enabled}")
     return ""
