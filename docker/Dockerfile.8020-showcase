@@ -1,0 +1,18 @@
+ARG BASE_IMAGE=localhost/8020-hermes:dbe38e21d44b6513b59f09fd421d94e06441720d
+FROM ${BASE_IMAGE}
+
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --chown=root:root --chmod=a+rX,go-w plugins/8020_documents /opt/hermes/plugins/8020_documents
+
+ARG HERMES_GIT_SHA
+ARG HERMES_UPSTREAM_SHA
+RUN printf '%s\n' "${HERMES_GIT_SHA}" > /opt/hermes/.hermes_build_sha \
+    && printf '%s\n' "${HERMES_UPSTREAM_SHA}" > /opt/hermes/.hermes_upstream_sha
+
+LABEL org.opencontainers.image.revision="${HERMES_GIT_SHA}" \
+      de.georghans.8020.upstream-revision="${HERMES_UPSTREAM_SHA}" \
+      de.georghans.8020.profile="showcase"

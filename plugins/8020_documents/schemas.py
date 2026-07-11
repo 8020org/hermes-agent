@@ -116,3 +116,21 @@ RENDER_OFFER_PDF = {
         ],
     ),
 }
+
+EXTRACT_INVOICE_DOCUMENT = {
+    "name": "extract_invoice_document",
+    "description": (
+        "Read one actor-owned Nextcloud PDF or XML invoice and return bounded text, "
+        "source hash, extraction method, and page count. This operation never writes files."
+    ),
+    "parameters": _object(
+        {
+            "path": {
+                "type": "string",
+                "pattern": r"^/(?!.*(?:^|/)\.\.?/)[^\x00-\x1f\\]{1,1000}\.(?:pdf|PDF|xml|XML)$",
+                "description": "Actor-relative path returned by nc_file_find.",
+            }
+        },
+        ["path"],
+    ),
+}

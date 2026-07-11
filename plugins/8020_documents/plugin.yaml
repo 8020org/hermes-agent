@@ -5,3 +5,4 @@ author: 8020
 kind: standalone
 provides_tools:
   - render_offer_pdf
+  - extract_invoice_document

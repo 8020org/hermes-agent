@@ -11,6 +11,7 @@ from gateway.session_context import reset_session_vars, set_session_vars
 
 documents = importlib.import_module("plugins.8020_documents")
 renderer = importlib.import_module("plugins.8020_documents.renderer")
+extractor = importlib.import_module("plugins.8020_documents.invoice_extractor")
 schemas = importlib.import_module("plugins.8020_documents.schemas")
 
 
@@ -62,16 +63,18 @@ def _walk_objects(schema: dict):
         yield from _walk_objects(schema["items"])
 
 
-def test_manifest_and_registration_expose_exactly_one_tool():
+def test_manifest_and_registration_separate_render_and_read_only_extraction():
     manifest = yaml.safe_load(Path(documents.__file__).with_name("plugin.yaml").read_text(encoding="utf-8"))
     assert manifest["kind"] == "standalone"
-    assert manifest["provides_tools"] == ["render_offer_pdf"]
+    assert manifest["provides_tools"] == ["render_offer_pdf", "extract_invoice_document"]
     ctx = FakeContext()
     documents.register(ctx)
-    assert len(ctx.calls) == 1
-    assert ctx.calls[0]["name"] == "render_offer_pdf"
-    assert ctx.calls[0]["toolset"] == "8020_documents"
-    assert ctx.calls[0]["check_fn"] is renderer.renderer_available
+    assert len(ctx.calls) == 2
+    by_name = {call["name"]: call for call in ctx.calls}
+    assert by_name["render_offer_pdf"]["toolset"] == "8020_documents"
+    assert by_name["render_offer_pdf"]["check_fn"] is renderer.renderer_available
+    assert by_name["extract_invoice_document"]["toolset"] == "8020_invoice_documents"
+    assert by_name["extract_invoice_document"]["check_fn"] is extractor.extractor_available
 
 
 def test_schema_is_closed_at_every_object_and_has_no_dangerous_argument_ceiling():
