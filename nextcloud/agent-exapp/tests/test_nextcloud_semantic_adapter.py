@@ -485,6 +485,14 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         self.nc = FakeNC()
         self.adapter = NextcloudSemanticAdapter(self.nc, "georg")
 
+    async def test_file_find_resolves_an_exact_file_path_instead_of_listing_below_it(self):
+        result = await self.adapter.dispatch(
+            "nc_file_find", {"path": "/8020/example.txt"}
+        )
+        self.assertEqual(len(result["files"]), 1)
+        self.assertEqual(result["files"][0]["file_id"], "42")
+        self.assertEqual(result["files"][0]["path"], "/8020/example.txt")
+
     async def test_file_read_honors_max_bytes_and_file_write_is_conditional(self):
         read = await self.adapter.dispatch("nc_file_read", {"file_id": "42", "max_bytes": 3})
         self.assertEqual(base64.b64decode(read["content_base64"]), b"abc")

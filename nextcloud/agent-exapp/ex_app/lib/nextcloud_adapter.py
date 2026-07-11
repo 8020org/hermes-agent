@@ -285,6 +285,9 @@ class NextcloudSemanticAdapter:
                 raise AdapterError("invalid_arguments", "query is invalid")
             nodes = await self.nc.files.find(["like", "name", f"%{query}%"], path)
         else:
+            selected = await self.nc.files.by_path(path)
+            if selected is not None and not bool(getattr(selected, "is_dir", False)):
+                return {"files": [_node(selected)]}
             nodes = await self.nc.files.listdir(path, depth=1, exclude_self=True)
         return {"files": [_node(node) for node in nodes[:limit]]}
 
