@@ -4937,6 +4937,7 @@ class SessionDB:
         archived_only: bool = False,
         exclude_children: bool = False,
         exclude_sources: List[str] = None,
+        user_id: str = None,
     ) -> int:
         """Count sessions, optionally filtered by source.
 
@@ -4968,6 +4969,9 @@ class SessionDB:
             placeholders = ",".join("?" for _ in exclude_sources)
             where_clauses.append(f"s.source NOT IN ({placeholders})")
             params.extend(exclude_sources)
+        if user_id is not None:
+            where_clauses.append("s.user_id = ?")
+            params.append(user_id)
         if cwd_prefix:
             clause, clause_params = _cwd_prefix_clause(cwd_prefix)
             where_clauses.append(clause)
@@ -4986,12 +4990,25 @@ class SessionDB:
             cursor = self._conn.execute(f"SELECT COUNT(*) FROM sessions s{where_sql}", params)
             return cursor.fetchone()[0]
 
-    def message_count(self, session_id: str = None) -> int:
+    def message_count(self, session_id: str = None, user_id: str = None) -> int:
         """Count messages, optionally for a specific session."""
         with self._lock:
-            if session_id:
+            if session_id and user_id is not None:
+                cursor = self._conn.execute(
+                    "SELECT COUNT(*) FROM messages m "
+                    "JOIN sessions s ON s.id = m.session_id "
+                    "WHERE m.session_id = ? AND s.user_id = ?",
+                    (session_id, user_id),
+                )
+            elif session_id:
                 cursor = self._conn.execute(
                     "SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)
+                )
+            elif user_id is not None:
+                cursor = self._conn.execute(
+                    "SELECT COUNT(*) FROM messages m "
+                    "JOIN sessions s ON s.id = m.session_id WHERE s.user_id = ?",
+                    (user_id,),
                 )
             else:
                 cursor = self._conn.execute("SELECT COUNT(*) FROM messages")
@@ -5322,7 +5339,7 @@ class SessionDB:
             self._remove_session_files(sessions_dir, sid)
         return count
 
-    def count_empty_sessions(self) -> int:
+    def count_empty_sessions(self, user_id: str = None) -> int:
         """Return the count of empty, non-active, non-archived sessions.
 
         "Empty" = ``message_count = 0`` AND the session has ended
@@ -5339,17 +5356,21 @@ class SessionDB:
         count.
         """
         with self._lock:
+            where_actor = " AND user_id = ?" if user_id is not None else ""
+            params = (user_id,) if user_id is not None else ()
             cursor = self._conn.execute(
                 "SELECT COUNT(*) FROM sessions "
                 "WHERE message_count = 0 "
                 "AND ended_at IS NOT NULL "
-                "AND archived = 0"
+                f"AND archived = 0{where_actor}",
+                params,
             )
             return cursor.fetchone()[0]
 
     def delete_empty_sessions(
         self,
         sessions_dir: Optional[Path] = None,
+        user_id: str = None,
     ) -> int:
         """Delete every empty, ended, non-archived session.
 
@@ -5379,11 +5400,14 @@ class SessionDB:
         removed_ids: list[str] = []
 
         def _do(conn):
+            where_actor = " AND user_id = ?" if user_id is not None else ""
+            params = (user_id,) if user_id is not None else ()
             cursor = conn.execute(
                 "SELECT id FROM sessions "
                 "WHERE message_count = 0 "
                 "AND ended_at IS NOT NULL "
-                "AND archived = 0"
+                f"AND archived = 0{where_actor}",
+                params,
             )
             session_ids = {row["id"] for row in cursor.fetchall()}
 

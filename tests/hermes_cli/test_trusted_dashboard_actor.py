@@ -14,6 +14,7 @@ from hermes_cli.dashboard_auth.ws_tickets import (
     internal_ws_credential,
     mint_ticket,
 )
+from hermes_state import SessionDB
 
 
 def _request(*, actor: str = "", principal: str = "agent-bridge") -> Request:
@@ -134,3 +135,52 @@ def test_server_spawned_gateway_and_pub_urls_carry_actor(monkeypatch):
     assert gateway["actor"] == ["nc:georg"]
     assert sidecar["actor"] == ["nc:georg"]
     assert sidecar["channel"] == ["channel-1"]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_session_resources_are_actor_scoped(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_TRUSTED_ACTOR_PRINCIPAL", "agent-bridge")
+    monkeypatch.setenv("HERMES_REQUIRE_TRUSTED_ACTOR", "1")
+    db_path = tmp_path / "state.db"
+    seed = SessionDB(db_path)
+    seed.create_session("georg-private", "tui", user_id="nc:georg")
+    seed.create_session("anna-private", "tui", user_id="nc:anna")
+    seed.close()
+
+    monkeypatch.setattr(
+        web_server,
+        "_open_session_db_for_profile",
+        lambda _profile=None: SessionDB(db_path),
+    )
+    georg = _request(actor="nc:georg")
+
+    listed = web_server.get_sessions(georg, limit=20, min_messages=0)
+    assert [row["id"] for row in listed["sessions"]] == ["georg-private"]
+    assert listed["total"] == 1
+
+    own = await web_server.get_session_detail("georg-private", georg)
+    assert own["user_id"] == "nc:georg"
+
+    for operation in (
+        lambda: web_server.get_session_detail("anna-private", georg),
+        lambda: web_server.rename_session_endpoint(
+            "anna-private", web_server.SessionRename(title="stolen"), georg
+        ),
+        lambda: web_server.delete_session_endpoint("anna-private", georg),
+    ):
+        with pytest.raises(Exception) as hidden:
+            await operation()
+        assert hidden.value.status_code == 404
+
+    verify = SessionDB(db_path)
+    assert verify.get_session("anna-private")["title"] is None
+    verify.close()
+
+
+def test_dashboard_session_list_fails_closed_without_actor(monkeypatch):
+    monkeypatch.setenv("HERMES_TRUSTED_ACTOR_PRINCIPAL", "agent-bridge")
+    monkeypatch.setenv("HERMES_REQUIRE_TRUSTED_ACTOR", "1")
+
+    with pytest.raises(Exception) as missing:
+        web_server.get_sessions(_request())
+    assert missing.value.status_code == 403

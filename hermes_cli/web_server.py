@@ -379,6 +379,36 @@ def _require_token(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
+def _request_actor_id(request: Optional[Request]) -> Optional[str]:
+    """Return the actor asserted by an authenticated trusted proxy.
+
+    Dashboard cookies authenticate the bridge service principal, not the
+    browser user.  In strict 8020 mode every actor-sensitive REST handler must
+    therefore resolve the bridge-only actor header before touching a session
+    row.  Generic/loopback upstream deployments keep returning ``None`` and
+    retain their original unscoped behavior.
+    """
+    if request is None:
+        return None
+    session = getattr(request.state, "session", None)
+    if session is not None:
+        from hermes_cli.dashboard_auth.routes import _trusted_actor_for_request
+
+        return _trusted_actor_for_request(request, session)
+    if _trusted_actor_required():
+        raise HTTPException(status_code=403, detail="Trusted actor assertion required")
+    return None
+
+
+def _owned_session_id_or_404(db, session_id: str, actor_id: Optional[str]) -> str:
+    """Resolve a session id without revealing foreign rows."""
+    sid = db.resolve_session_id(session_id)
+    row = db.get_session(sid) if sid else None
+    if not row or (actor_id is not None and row.get("user_id") != actor_id):
+        raise HTTPException(status_code=404, detail="Session not found")
+    return sid
+
+
 # Accepted Host header values for loopback binds. DNS rebinding attacks
 # point a victim browser at an attacker-controlled hostname (evil.test)
 # which resolves to 127.0.0.1 after a TTL flip — bypassing same-origin
@@ -3943,6 +3973,7 @@ def _strip_session_list_rows(sessions: List[Dict[str, Any]]) -> List[Dict[str, A
 
 @app.get("/api/sessions")
 def get_sessions(
+    request: Request,
     limit: int = 20,
     offset: int = 0,
     min_messages: int = 0,
@@ -3969,6 +4000,7 @@ def get_sessions(
     Rows omit ``system_prompt``/``model_config`` (the payload-dominating
     fields no list UI reads) unless ``full=1`` is passed.
     """
+    actor_id = _request_actor_id(request)
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(
             status_code=400,
@@ -4007,6 +4039,7 @@ def get_sessions(
                 # rows, skip the system_prompt blob inside SQLite too (pairs
                 # with the API-level _strip_session_list_rows below).
                 compact_rows=not full,
+                user_id=actor_id,
             )
             total = db.session_count(
                 source=source or None,
@@ -4016,6 +4049,7 @@ def get_sessions(
                 include_archived=include_archived,
                 archived_only=archived_only,
                 exclude_children=True,
+                user_id=actor_id,
             )
             now = time.time()
             for s in sessions:
@@ -4042,6 +4076,7 @@ def get_sessions(
 
 @app.get("/api/profiles/sessions")
 def get_profiles_sessions(
+    request: Request,
     limit: int = 20,
     offset: int = 0,
     min_messages: int = 0,
@@ -4064,6 +4099,7 @@ def get_profiles_sessions(
     Rows omit ``system_prompt``/``model_config`` unless ``full=1`` — same
     list projection as ``/api/sessions``.
     """
+    actor_id = _request_actor_id(request)
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
     if order not in ("created", "recent"):
@@ -4127,6 +4163,7 @@ def get_profiles_sessions(
                 order_by_last_active=order == "recent",
                 # Same SQL-level blob skip as /api/sessions (see above).
                 compact_rows=not full,
+                user_id=actor_id,
             )
             profile_total = db.session_count(
                 source=source_filter,
@@ -4135,6 +4172,7 @@ def get_profiles_sessions(
                 include_archived=include_archived,
                 archived_only=archived_only,
                 exclude_children=True,
+                user_id=actor_id,
             )
             total += profile_total
             profile_totals[name] = profile_total
@@ -4168,7 +4206,12 @@ def get_profiles_sessions(
 
 
 @app.get("/api/sessions/search")
-async def search_sessions(q: str = "", limit: int = 20, profile: Optional[str] = None):
+async def search_sessions(
+    q: str = "",
+    limit: int = 20,
+    profile: Optional[str] = None,
+    request: Request = None,
+):
     """Search sessions by ID plus full-text message content using FTS5.
 
     Direct session-id matches are surfaced first, then FTS message-content
@@ -4179,6 +4222,7 @@ async def search_sessions(q: str = "", limit: int = 20, profile: Optional[str] =
     Branches also use ``parent_session_id``, but they are real alternate
     conversations; don't collapse branch-specific hits back into the parent.
     """
+    actor_id = _request_actor_id(request)
     if not q or not q.strip():
         return {"results": []}
     try:
@@ -4268,8 +4312,14 @@ async def search_sessions(q: str = "", limit: int = 20, profile: Optional[str] =
                 root = compression_root(raw_sid)
                 if root in seen or len(seen) >= safe_limit:
                     return
+                tip = lineage_tip(root)
+                owned = db.get_session(tip)
+                if actor_id is not None and (
+                    not owned or owned.get("user_id") != actor_id
+                ):
+                    return
                 payload = dict(payload)
-                payload["session_id"] = lineage_tip(root)
+                payload["session_id"] = tip
                 payload["lineage_root"] = root
                 seen[root] = payload
 
@@ -9547,7 +9597,7 @@ class BulkDeleteSessions(BaseModel):
 
 
 @app.post("/api/sessions/bulk-delete")
-async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
+async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions, request: Request):
     """Delete every session in ``body.ids`` in a single DB transaction.
 
     Backs the dashboard's bulk-select-and-delete flow on the sessions
@@ -9588,31 +9638,41 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
             status_code=400,
             detail="ids must contain at most 500 entries",
         )
+    actor_id = _request_actor_id(request)
     db = _open_session_db_for_profile(body.profile)
     try:
-        deleted = db.delete_sessions(body.ids)
+        owned_ids = body.ids
+        if actor_id is not None:
+            owned_ids = []
+            for raw_id in body.ids:
+                sid = db.resolve_session_id(raw_id)
+                row = db.get_session(sid) if sid else None
+                if row and row.get("user_id") == actor_id:
+                    owned_ids.append(sid)
+        deleted = db.delete_sessions(owned_ids)
         return {"ok": True, "deleted": deleted}
     finally:
         db.close()
 
 
 @app.get("/api/sessions/empty/count")
-async def count_empty_sessions_endpoint(profile: Optional[str] = None):
+async def count_empty_sessions_endpoint(request: Request, profile: Optional[str] = None):
     """Return the number of empty, ended, non-archived sessions.
 
     Drives the dashboard's "Delete empty (N)" button — when N is 0 the
     UI hides the affordance so users aren't presented with a button
     that does nothing. Cheap, single-COUNT query.
     """
+    actor_id = _request_actor_id(request)
     db = _open_session_db_for_profile(profile)
     try:
-        return {"count": db.count_empty_sessions()}
+        return {"count": db.count_empty_sessions(user_id=actor_id)}
     finally:
         db.close()
 
 
 @app.delete("/api/sessions/empty")
-async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
+async def delete_empty_sessions_endpoint(request: Request, profile: Optional[str] = None):
     """Delete every empty (``message_count == 0``), ended,
     non-archived session in a single transaction.
 
@@ -9631,30 +9691,37 @@ async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
     prune-on-startup pass. Matching that pre-existing trade-off keeps
     the two delete endpoints' DB-vs-disk behaviour consistent.
     """
+    actor_id = _request_actor_id(request)
     db = _open_session_db_for_profile(profile)
     try:
-        deleted = db.delete_empty_sessions()
+        deleted = db.delete_empty_sessions(user_id=actor_id)
         return {"ok": True, "deleted": deleted}
     finally:
         db.close()
 
 
 @app.get("/api/sessions/stats")
-async def get_session_stats(profile: Optional[str] = None):
+async def get_session_stats(request: Request, profile: Optional[str] = None):
     """Session-store statistics for the Sessions page (mirrors `hermes sessions stats`).
 
     Registered before ``/api/sessions/{session_id}`` so the literal ``stats``
     path isn't captured as a session id by the parameterized route.
     """
+    actor_id = _request_actor_id(request)
     db = _open_session_db_for_profile(profile)
     try:
-        total = db.session_count(include_archived=True)
-        active_store = db.session_count(include_archived=False)
-        archived = db.session_count(archived_only=True)
-        messages = db.message_count()
+        total = db.session_count(include_archived=True, user_id=actor_id)
+        active_store = db.session_count(include_archived=False, user_id=actor_id)
+        archived = db.session_count(archived_only=True, user_id=actor_id)
+        messages = db.message_count(user_id=actor_id)
         by_source: Dict[str, int] = {}
         try:
-            for s in db.list_sessions_rich(limit=10000, include_archived=True, compact_rows=True):
+            for s in db.list_sessions_rich(
+                limit=10000,
+                include_archived=True,
+                compact_rows=True,
+                user_id=actor_id,
+            ):
                 src = str(s.get("source") or "cli")
                 by_source[src] = by_source.get(src, 0) + 1
         except Exception:
@@ -9686,13 +9753,14 @@ def _open_session_db_for_profile(profile: Optional[str]):
 
 
 @app.get("/api/sessions/{session_id}")
-async def get_session_detail(session_id: str, profile: Optional[str] = None):
+async def get_session_detail(
+    session_id: str, request: Request, profile: Optional[str] = None
+):
+    actor_id = _request_actor_id(request)
     db = _open_session_db_for_profile(profile)
     try:
-        sid = db.resolve_session_id(session_id)
-        session = db.get_session(sid) if sid else None
-        if not session:
-            raise HTTPException(status_code=404, detail="Session not found")
+        sid = _owned_session_id_or_404(db, session_id, actor_id)
+        session = db.get_session(sid)
         if profile:
             session["profile"] = _cron_profile_home(profile)[0]
         return session
@@ -9704,13 +9772,17 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None):
 @app.get("/api/sessions/{session_id}/latest-descendant")
 async def get_session_latest_descendant(
     session_id: str,
+    request: Request,
     profile: Optional[str] = None,
 ):
+    actor_id = _request_actor_id(request)
     db = _open_session_db_for_profile(profile)
     try:
-        latest, path = _session_latest_descendant(session_id, db)
+        owned_sid = _owned_session_id_or_404(db, session_id, actor_id)
+        latest, path = _session_latest_descendant(owned_sid, db)
         if not latest:
             raise HTTPException(status_code=404, detail="Session not found")
+        _owned_session_id_or_404(db, latest, actor_id)
         return {
             "requested_session_id": path[0] if path else session_id,
             "session_id": latest,
@@ -9723,16 +9795,17 @@ async def get_session_latest_descendant(
 @app.get("/api/sessions/{session_id}/messages")
 async def get_session_messages(
     session_id: str,
+    request: Request,
     profile: Optional[str] = None,
     limit: Optional[int] = None,
     offset: int = 0,
 ):
+    actor_id = _request_actor_id(request)
     db = _open_session_db_for_profile(profile)
     try:
-        sid = db.resolve_session_id(session_id)
-        if not sid:
-            raise HTTPException(status_code=404, detail="Session not found")
+        sid = _owned_session_id_or_404(db, session_id, actor_id)
         sid = db.resolve_resume_session_id(sid)
+        _owned_session_id_or_404(db, sid, actor_id)
         # Clamp limit to prevent abuse (max 500 per page)
         _limit = min(limit, 500) if limit is not None else None
         messages = db.get_messages(sid, limit=_limit, offset=offset)
@@ -9750,10 +9823,13 @@ async def get_session_messages(
 
 
 @app.delete("/api/sessions/{session_id}")
-async def delete_session_endpoint(session_id: str, profile: Optional[str] = None):
+async def delete_session_endpoint(
+    session_id: str, request: Request, profile: Optional[str] = None
+):
     # ``profile`` deletes a session belonging to another (local) profile by
     # opening its state.db directly. Remote profiles never reach here — the
     # desktop routes their DELETE to the remote backend. Omit for current/default.
+    actor_id = _request_actor_id(request)
     db = _open_session_db_for_profile(profile)
     try:
         # Resolve exact ids / unique prefixes like every other session endpoint
@@ -9767,7 +9843,14 @@ async def delete_session_endpoint(session_id: str, profile: Optional[str] = None
         # the bulk-delete endpoint, which already treats ghost ids as success.
         sid = db.resolve_session_id(session_id)
         if not sid:
+            if actor_id is not None:
+                raise HTTPException(status_code=404, detail="Session not found")
             return {"ok": True, "already_absent": True}
+        row = db.get_session(sid)
+        if actor_id is not None and (
+            not row or row.get("user_id") != actor_id
+        ):
+            raise HTTPException(status_code=404, detail="Session not found")
         db.delete_session(sid)
         return {"ok": True}
     finally:
@@ -9783,18 +9866,19 @@ class SessionRename(BaseModel):
 
 
 @app.patch("/api/sessions/{session_id}")
-async def rename_session_endpoint(session_id: str, body: SessionRename):
+async def rename_session_endpoint(
+    session_id: str, body: SessionRename, request: Request
+):
     """Update a session: rename (or clear its title) and/or archive it.
 
     ``title`` renames (empty/null clears the title); ``archived`` soft-hides or
     restores the session. Either field may be omitted. ``profile`` targets
     another profile's session.
     """
+    actor_id = _request_actor_id(request)
     db = _open_session_db_for_profile(body.profile)
     try:
-        sid = db.resolve_session_id(session_id)
-        if not sid:
-            raise HTTPException(status_code=404, detail="Session not found")
+        sid = _owned_session_id_or_404(db, session_id, actor_id)
         if body.title is None and body.archived is None:
             raise HTTPException(
                 status_code=400,
@@ -9817,13 +9901,14 @@ async def rename_session_endpoint(session_id: str, body: SessionRename):
 
 
 @app.get("/api/sessions/{session_id}/export")
-async def export_session_endpoint(session_id: str, profile: Optional[str] = None):
+async def export_session_endpoint(
+    session_id: str, request: Request, profile: Optional[str] = None
+):
     """Export a single session (metadata + messages) as JSON."""
+    actor_id = _request_actor_id(request)
     db = _open_session_db_for_profile(profile)
     try:
-        sid = db.resolve_session_id(session_id)
-        if not sid:
-            raise HTTPException(status_code=404, detail="Session not found")
+        sid = _owned_session_id_or_404(db, session_id, actor_id)
         data = db.export_session(sid)
         if data is None:
             raise HTTPException(status_code=404, detail="Session not found")
@@ -9861,8 +9946,9 @@ class SessionPrune(BaseModel):
 
 
 @app.post("/api/sessions/prune")
-async def prune_sessions_endpoint(body: SessionPrune):
+async def prune_sessions_endpoint(body: SessionPrune, request: Request):
     """Delete ended sessions matching filters (mirrors `hermes sessions prune`)."""
+    actor_id = _request_actor_id(request)
     has_window = (
         body.started_before is not None or body.started_after is not None
     )
@@ -9900,7 +9986,7 @@ async def prune_sessions_endpoint(body: SessionPrune):
             max_messages=body.max_messages,
             model_like=(body.model_like or None),
             provider=(body.provider or None),
-            user_id=(body.user_id or None),
+            user_id=(actor_id if actor_id is not None else (body.user_id or None)),
             chat_id=(body.chat_id or None),
             chat_type=(body.chat_type or None),
             branch_like=(body.branch_like or None),
