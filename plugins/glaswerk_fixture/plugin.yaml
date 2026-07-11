@@ -1,0 +1,9 @@
+name: glaswerk_fixture
+version: 0.1.0
+description: "Read-only bank and pricing inputs for the Glaswerk Rhein showcase."
+author: 8020
+kind: standalone
+provides_tools:
+  - bank_list_accounts
+  - bank_list_transactions
+  - lookup_price
