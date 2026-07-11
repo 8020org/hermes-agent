@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import sys
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from starlette.requests import Request
 
@@ -198,6 +200,38 @@ class SchemaParityTests(unittest.TestCase):
 
 
 class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_source_forwarder_uses_timestamped_hmac_and_stable_delivery_id(self):
+        response = Mock(status_code=202)
+        response.json.return_value = {"status": "accepted"}
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.return_value = response
+        with (
+            patch.object(main, "_source_webhook_secret", return_value="secret"),
+            patch.object(
+                main,
+                "_source_webhook_url",
+                return_value="http://hermes:8644/webhooks/nextcloud-8020",
+            ),
+            patch.object(main.time, "time", return_value=1_783_778_900),
+            patch.object(main.httpx, "AsyncClient", return_value=client),
+        ):
+            status, payload = await main._forward_source_event(
+                event_type="mail",
+                source={"kind": "nextcloud_mail_message", "message_uri": "source"},
+                delivery_id="stable-delivery",
+            )
+        self.assertEqual((status, payload), (202, {"status": "accepted"}))
+        call = client.post.await_args
+        body = call.kwargs["content"]
+        headers = call.kwargs["headers"]
+        expected = hmac.new(
+            b"secret", headers["x-webhook-timestamp"].encode() + b"." + body, hashlib.sha256
+        ).hexdigest()
+        self.assertEqual(headers["x-webhook-signature-v2"], expected)
+        self.assertEqual(headers["x-request-id"], "stable-delivery")
+        self.assertNotIn(b"actor", body)
+
     async def test_service_token_is_required_before_trusted_actor(self):
         request = make_request(
             {"path": "/8020"},
@@ -253,18 +287,42 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["capabilities"]["contacts"], False)
         self.assertIs(type(payload["capabilities"]["files"]), bool)
 
-    async def test_mail_event_requires_appapi_actor_and_fails_closed_after_normalization(self):
+    async def test_mail_event_requires_appapi_actor_and_forwards_only_normalized_source(self):
+        message_uri = "https://georghans.de/ocs/v2.php/apps/mail/message/42"
         payload = {
-            "message_uri": "https://georghans.de/ocs/v2.php/apps/mail/message/42",
-            "event_reference": "mail:fixture:42",
+            "message_uri": message_uri,
+            "event_reference": "nextcloud-mail:new-message:v1:"
+            + hashlib.sha256(message_uri.encode()).hexdigest(),
         }
         missing = await main.mail_new_message_event(make_request(payload))
         self.assertEqual(missing.status_code, 401)
-        accepted = await main.mail_new_message_event(make_request(payload, username="georg"))
+        forward = AsyncMock(return_value=(202, {"status": "accepted"}))
+        with (
+            patch.dict("os.environ", {"NEXTCLOUD_URL": "https://georghans.de"}),
+            patch.object(main, "_forward_source_event", forward),
+        ):
+            accepted = await main.mail_new_message_event(
+                make_request(payload, username="georg")
+            )
         body = json.loads(accepted.body)
-        self.assertEqual(accepted.status_code, 503)
-        self.assertFalse(body["accepted"])
-        self.assertEqual(body["source"]["actor"], "nc:georg")
+        self.assertEqual(accepted.status_code, 202)
+        self.assertTrue(body["accepted"])
+        forward.assert_awaited_once_with(
+            event_type="mail",
+            source={
+                "kind": "nextcloud_mail_message",
+                "message_uri": message_uri,
+                "event_reference": payload["event_reference"],
+            },
+            delivery_id=payload["event_reference"],
+        )
+
+        invalid = dict(payload, event_reference=payload["event_reference"][:-1] + "0")
+        with patch.dict("os.environ", {"NEXTCLOUD_URL": "https://georghans.de"}):
+            rejected = await main.mail_new_message_event(
+                make_request(invalid, username="georg")
+            )
+        self.assertEqual(rejected.status_code, 400)
 
 
 class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):

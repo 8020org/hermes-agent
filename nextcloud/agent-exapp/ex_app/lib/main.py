@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import hmac
 import os
 import re
@@ -8,7 +9,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, quote, urlencode
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
@@ -169,6 +170,75 @@ def _nextcloud_internal_token() -> str:
         "NEXTCLOUD_8020_INTERNAL_TOKEN", "NEXTCLOUD_8020_INTERNAL_TOKEN_FILE"
     )
     return token or _bridge_internal_token()
+
+
+def _source_webhook_secret() -> str:
+    token = _secret_from_env(
+        "NEXTCLOUD_8020_WEBHOOK_SECRET", "NEXTCLOUD_8020_WEBHOOK_SECRET_FILE"
+    )
+    return token or _bridge_internal_token()
+
+
+def _source_webhook_url() -> str:
+    return os.getenv(
+        "NEXTCLOUD_8020_WEBHOOK_URL",
+        "http://hermes:8644/webhooks/nextcloud-8020",
+    ).strip()
+
+
+async def _forward_source_event(
+    *, event_type: str, source: dict[str, str], delivery_id: str
+) -> tuple[int, dict[str, Any]]:
+    """Send one normalized source reference through Hermes' native HMAC route."""
+    url = _source_webhook_url()
+    secret = _source_webhook_secret()
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        parsed = None
+    if (
+        not secret
+        or parsed is None
+        or parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path != "/webhooks/nextcloud-8020"
+    ):
+        raise RuntimeError("source webhook is not configured")
+
+    body = json.dumps(
+        {"event_type": event_type, "source": source},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    timestamp = str(int(time.time()))
+    signature = hmac.new(
+        secret.encode("utf-8"), timestamp.encode("ascii") + b"." + body, hashlib.sha256
+    ).hexdigest()
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(10.0, connect=3.0), follow_redirects=False
+    ) as client:
+        response = await client.post(
+            url,
+            content=body,
+            headers={
+                "content-type": "application/json",
+                "x-request-id": delivery_id,
+                "x-webhook-timestamp": timestamp,
+                "x-webhook-signature-v2": signature,
+            },
+        )
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if response.status_code not in {200, 202} or not isinstance(payload, dict):
+        raise RuntimeError("source webhook rejected the event")
+    return response.status_code, payload
 
 
 def _bearer_token(request: Request) -> str:
@@ -558,10 +628,10 @@ async def internal_nextcloud(operation: str, request: Request) -> JSONResponse:
     return JSONResponse({"success": True, "operation": operation, "result": result})
 
 
-_MAIL_EVENT_URI_RE = re.compile(
-    r"^https?://[^/]+/ocs/v2\.php/apps/mail/message/[1-9][0-9]*$"
+_MAIL_EVENT_PATH_RE = re.compile(r"^/ocs/v2\.php/apps/mail/message/[1-9][0-9]*$")
+_MAIL_EVENT_REFERENCE_RE = re.compile(
+    r"^nextcloud-mail:new-message:v1:[0-9a-f]{64}$"
 )
-_EVENT_REFERENCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}$")
 
 
 @APP.post("/events/mail/new-message")
@@ -579,22 +649,59 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
         return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
     message_uri = payload.get("message_uri")
     event_reference = payload.get("event_reference")
+    nextcloud_url = os.getenv("NEXTCLOUD_URL", "").strip()
+    try:
+        message_parts = urlsplit(message_uri) if isinstance(message_uri, str) else None
+        nextcloud_parts = urlsplit(nextcloud_url)
+    except ValueError:
+        message_parts = None
+        nextcloud_parts = None
+    expected_reference = (
+        "nextcloud-mail:new-message:v1:"
+        + hashlib.sha256(message_uri.encode("utf-8")).hexdigest()
+        if isinstance(message_uri, str)
+        else ""
+    )
     if (
-        not isinstance(message_uri, str)
-        or not _MAIL_EVENT_URI_RE.fullmatch(message_uri)
+        message_parts is None
+        or nextcloud_parts is None
+        or message_parts.scheme != nextcloud_parts.scheme
+        or message_parts.netloc != nextcloud_parts.netloc
+        or not _MAIL_EVENT_PATH_RE.fullmatch(message_parts.path)
+        or message_parts.query
+        or message_parts.fragment
         or not isinstance(event_reference, str)
-        or not _EVENT_REFERENCE_RE.fullmatch(event_reference)
+        or not _MAIL_EVENT_REFERENCE_RE.fullmatch(event_reference)
+        or not hmac.compare_digest(event_reference, expected_reference)
     ):
         return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
     source = {
         "kind": "nextcloud_mail_message",
-        "actor": f"nc:{owner_uid}",
         "message_uri": message_uri,
         "event_reference": event_reference,
     }
+    try:
+        upstream_status, upstream = await _forward_source_event(
+            event_type="mail", source=source, delivery_id=event_reference
+        )
+    except Exception:
+        return JSONResponse(
+            {"accepted": False, "status": "event_forwarding_failed"},
+            status_code=503,
+        )
+    duplicate = upstream_status == 200 and upstream.get("status") == "duplicate"
+    if upstream_status == 200 and not duplicate:
+        return JSONResponse(
+            {"accepted": False, "status": "event_forwarding_rejected"},
+            status_code=502,
+        )
     return JSONResponse(
-        {"accepted": False, "status": "event_forwarding_not_configured", "source": source},
-        status_code=503,
+        {
+            "accepted": True,
+            "status": "duplicate" if duplicate else "accepted",
+            "delivery_id": event_reference,
+        },
+        status_code=200 if duplicate else 202,
     )
 
 
