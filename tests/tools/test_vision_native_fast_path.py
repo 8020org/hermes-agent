@@ -186,6 +186,24 @@ class TestVisionAnalyzeNative:
 class TestHandleVisionAnalyzeFastPath:
     """Verify the dispatcher chooses fast-path vs aux-LLM correctly."""
 
+    def test_native_runtime_satisfies_tool_requirement_without_aux_client(self):
+        """Native main-model vision exposes the tool without aux credentials."""
+        from agent.auxiliary_client import set_runtime_main, clear_runtime_main
+        from tools.vision_tools import check_vision_requirements
+
+        set_runtime_main("openai-codex", "gpt-5.5")
+        try:
+            with patch(
+                "agent.image_routing.decide_image_input_mode",
+                return_value="native",
+            ), patch(
+                "agent.auxiliary_client.resolve_vision_provider_client",
+            ) as resolve_aux:
+                assert check_vision_requirements() is True
+                resolve_aux.assert_not_called()
+        finally:
+            clear_runtime_main()
+
     def test_vision_capable_main_model_uses_fast_path(self, tmp_path, monkeypatch):
         """Main model supports native vision → fast path returns multimodal."""
         img = tmp_path / "x.png"

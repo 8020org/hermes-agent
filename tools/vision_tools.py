@@ -1367,6 +1367,14 @@ def check_vision_requirements() -> bool:
     tool list whenever the explicit provider name was unresolvable, even
     when the auto chain would have served the request (issue #31179).
     """
+    # A native-vision main runtime needs no separately resolvable auxiliary
+    # client: the tool returns a multimodal envelope that the next main-model
+    # turn consumes.  This check runs during initial tool discovery, so honor
+    # that path before probing auxiliary credentials (notably credential-pool
+    # OAuth entries that are intentionally unavailable to fresh processes).
+    if _should_use_native_vision_fast_path():
+        return True
+
     try:
         from agent.auxiliary_client import resolve_vision_provider_client
     except ImportError:
