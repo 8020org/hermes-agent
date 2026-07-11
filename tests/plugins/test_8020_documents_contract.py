@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import json
 from pathlib import Path
+import subprocess
 
 import pytest
 import yaml
@@ -205,3 +206,64 @@ def test_external_and_filesystem_resource_fetch_is_denied():
     for address in ("https://example.invalid/logo.svg", "file:///etc/passwd", "/etc/passwd"):
         with pytest.raises(ValueError, match="disabled"):
             renderer._deny_external_fetch(address)
+
+
+def test_scan_extraction_exposes_private_page_images_for_native_vision(monkeypatch, tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = workspace / "scan.pdf"
+    source.write_bytes(b"%PDF-1.4\nfixture scan\n%%EOF\n")
+    monkeypatch.setattr(extractor, "WORKSPACE_ROOTS", {"nc:georg": workspace})
+    monkeypatch.setattr(extractor, "_pdf_pages", lambda _source: 1)
+    preview = tmp_path / "cache" / "page-1.png"
+
+    def fake_run(arguments, timeout=45):
+        if arguments[0].endswith("pdftotext"):
+            output = b""
+        elif arguments[0].endswith("pdftoppm"):
+            prefix = Path(arguments[-1])
+            prefix.with_suffix(".pgm").write_bytes(b"P5\n1 1\n255\n\x00")
+            output = b""
+        elif arguments[0].endswith("tesseract"):
+            output = b"Rechnung: ER-2026-0017\nGesamt: 655,69 EUR\n"
+        else:  # pragma: no cover - guards future extractor command changes
+            raise AssertionError(arguments)
+        return subprocess.CompletedProcess(arguments, 0, stdout=output, stderr=b"")
+
+    def fake_previews(_source, pages, _digest):
+        assert pages == 1
+        preview.parent.mkdir()
+        preview.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return [str(preview)]
+
+    monkeypatch.setattr(extractor, "_run", fake_run)
+    monkeypatch.setattr(extractor, "_render_page_images", fake_previews)
+    result = extractor.extract_invoice("/scan.pdf", actor="nc:georg")
+    assert result["method"] == "pdf_ocr"
+    assert result["page_images"] == [str(preview)]
+    assert "ER-2026-0017" in result["text"]
+
+
+def test_text_pdf_and_xml_do_not_create_vision_previews(monkeypatch, tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    pdf = workspace / "invoice.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nfixture\n%%EOF\n")
+    xml = workspace / "invoice.xml"
+    xml.write_text("<Invoice>" + "x" * 100 + "</Invoice>", encoding="utf-8")
+    monkeypatch.setattr(extractor, "WORKSPACE_ROOTS", {"nc:georg": workspace})
+    monkeypatch.setattr(extractor, "_pdf_pages", lambda _source: 1)
+    monkeypatch.setattr(
+        extractor,
+        "_run",
+        lambda arguments, timeout=45: subprocess.CompletedProcess(
+            arguments, 0, stdout=(b"born digital invoice " * 10), stderr=b""
+        ),
+    )
+    monkeypatch.setattr(
+        extractor,
+        "_render_page_images",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("must not render")),
+    )
+    assert extractor.extract_invoice("/invoice.pdf", actor="nc:georg")["page_images"] == []
+    assert extractor.extract_invoice("/invoice.xml", actor="nc:georg")["page_images"] == []

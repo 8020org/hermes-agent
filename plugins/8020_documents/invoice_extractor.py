@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -14,6 +15,7 @@ WORKSPACE_ROOTS = {"nc:georg": Path("/workspaces/georg/nextcloud")}
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_TEXT_CHARS = 200_000
 MAX_OCR_PAGES = 6
+CACHE_ROOT = Path(os.environ.get("HERMES_HOME", "~/.hermes")).expanduser() / "cache" / "8020_documents"
 
 
 class InvoiceExtractionError(ValueError):
@@ -90,7 +92,39 @@ def _pdf_pages(source: Path) -> int:
     raise InvoiceExtractionError("PDF-Seitenzahl konnte nicht bestimmt werden")
 
 
-def _ocr_pdf(source: Path, pages: int) -> str:
+def _render_page_images(source: Path, pages: int, digest: str) -> list[str]:
+    """Render stable, private page previews for Hermes' native vision tool.
+
+    Tesseract remains the fast first pass.  A scan can legitimately contain a
+    font or image defect that makes the text pass ambiguous, though, so the
+    extraction result also exposes local PNG previews.  The attached skill can
+    then ask Hermes' existing ``vision_analyze`` tool for a second reading.
+    These are runtime cache files, never Nextcloud business artifacts.
+    """
+    CACHE_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(CACHE_ROOT, 0o700)
+    expected = [CACHE_ROOT / f"{digest}-page-{page}.png" for page in range(1, pages + 1)]
+    if not all(path.is_file() for path in expected):
+        temporary = Path(tempfile.mkdtemp(prefix=f".{digest[:12]}-", dir=CACHE_ROOT))
+        try:
+            temporary_prefix = temporary / "page"
+            _run([
+                "/usr/bin/pdftoppm", "-f", "1", "-l", str(pages), "-r", "220",
+                "-png", str(source), str(temporary_prefix),
+            ], timeout=90)
+            rendered = sorted(temporary.glob("page-*.png"))
+            if len(rendered) != pages:
+                raise InvoiceExtractionError("Scan-Vorschauen konnten nicht vollständig gerendert werden")
+            for page, rendered_path in enumerate(rendered, 1):
+                target = CACHE_ROOT / f"{digest}-page-{page}.png"
+                os.chmod(rendered_path, 0o600)
+                os.replace(rendered_path, target)
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+    return [str(path) for path in expected]
+
+
+def _ocr_pdf(source: Path, pages: int, digest: str) -> tuple[str, list[str]]:
     if pages > MAX_OCR_PAGES:
         raise InvoiceExtractionError("Scan hat zu viele Seiten für die sichere Extraktion")
     with tempfile.TemporaryDirectory(prefix="8020-invoice-ocr-") as directory:
@@ -107,15 +141,18 @@ def _ocr_pdf(source: Path, pages: int) -> str:
             texts.append(_decode(_run([
                 "/usr/bin/tesseract", str(image), "stdout", "-l", "deu+eng", "--psm", "6",
             ], timeout=90).stdout))
-        return "\n\n".join(texts).strip()
+        text = "\n\n".join(texts).strip()
+    return text, _render_page_images(source, pages, digest)
 
 
 def extract_invoice(relative_path: Any, *, actor: str | None = None) -> dict[str, Any]:
     actor = actor if actor is not None else _actor()
     source, suffix = _safe_source(actor, relative_path)
     raw = source.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
     method = "xml"
     pages = 1
+    page_images: list[str] = []
     if suffix == ".xml":
         text = _decode(raw)
     else:
@@ -123,17 +160,18 @@ def extract_invoice(relative_path: Any, *, actor: str | None = None) -> dict[str
         text = _decode(_run(["/usr/bin/pdftotext", "-layout", str(source), "-"]).stdout)
         method = "pdf_text"
         if len("".join(text.split())) < 80:
-            text = _ocr_pdf(source, pages)
+            text, page_images = _ocr_pdf(source, pages, digest)
             method = "pdf_ocr"
     if not text:
         raise InvoiceExtractionError("Dokument enthält keinen zuverlässig extrahierbaren Text")
     truncated = len(text) > MAX_TEXT_CHARS
     return {
         "path": str(relative_path),
-        "sha256": hashlib.sha256(raw).hexdigest(),
+        "sha256": digest,
         "mime_type": "application/xml" if suffix == ".xml" else "application/pdf",
         "method": method,
         "pages": pages,
         "text": text[:MAX_TEXT_CHARS],
         "truncated": truncated,
+        "page_images": page_images,
     }
