@@ -632,6 +632,165 @@ _MAIL_EVENT_PATH_RE = re.compile(r"^/ocs/v2\.php/apps/mail/message/[1-9][0-9]*$"
 _MAIL_EVENT_REFERENCE_RE = re.compile(
     r"^nextcloud-mail:new-message:v1:[0-9a-f]{64}$"
 )
+_FILES_EVENT_CLASSES = frozenset(
+    {
+        r"OCP\Files\Events\Node\NodeCreatedEvent",
+        r"OCP\Files\Events\Node\NodeWrittenEvent",
+    }
+)
+_FILES_EVENT_MAX_BYTES = 64 * 1024
+_FILES_EVENT_ETAG_RE = re.compile(r'^[^\x00-\x1f\x7f]{1,256}$')
+
+
+def _automation_owner_uid() -> str:
+    """Return the server-configured actor for Nextcloud source events."""
+    return os.getenv("NEXTCLOUD_8020_AUTOMATION_OWNER", "").strip()
+
+
+async def _closed_event_payload(request: Request) -> dict[str, Any] | None:
+    """Decode a small webhook payload without allowing an unbounded body."""
+    content_length = request.headers.get("content-length", "").strip()
+    if content_length:
+        try:
+            if int(content_length) < 0 or int(content_length) > _FILES_EVENT_MAX_BYTES:
+                return None
+        except ValueError:
+            return None
+    body = await request.body()
+    if len(body) > _FILES_EVENT_MAX_BYTES:
+        return None
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _files_delivery_id(file_id: str, etag: str) -> str:
+    state = json.dumps(
+        {"etag": etag, "file_id": file_id},
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    return "nextcloud-files:file-state:v1:" + hashlib.sha256(state).hexdigest()
+
+
+@APP.post("/events/files")
+async def files_source_event(request: Request) -> JSONResponse:
+    """Normalize one AppAPI-authenticated Files event into a source reference.
+
+    Webhook metadata is never treated as file authority.  The selected node is
+    looked up again through the signed actor before its current path and ETag
+    are forwarded to Hermes.
+    """
+    signed_uid = _verified_nextcloud_uid(request)
+    owner_uid = _automation_owner_uid()
+    if not signed_uid:
+        return JSONResponse(
+            {"accepted": False, "status": "nextcloud_actor_required"}, status_code=401
+        )
+    if not _NEXTCLOUD_UID_RE.fullmatch(owner_uid):
+        return JSONResponse(
+            {"accepted": False, "status": "event_owner_not_configured"},
+            status_code=503,
+        )
+
+    payload = await _closed_event_payload(request)
+    if payload is None or set(payload) != {"event", "user", "time", "authentication"}:
+        return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+    event = payload.get("event")
+    user = payload.get("user")
+    event_time = payload.get("time")
+    authentication = payload.get("authentication")
+    if (
+        not isinstance(event, dict)
+        or set(event) != {"class", "node"}
+        or not isinstance(user, dict)
+        or set(user) != {"uid", "displayName"}
+        or not isinstance(user.get("uid"), str)
+        or not isinstance(user.get("displayName"), str)
+        or isinstance(event_time, bool)
+        or not isinstance(event_time, int)
+        or event_time < 0
+        or not isinstance(authentication, dict)
+    ):
+        return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+    if signed_uid != owner_uid or user["uid"] != signed_uid:
+        return JSONResponse({"accepted": False, "status": "actor_mismatch"}, status_code=403)
+
+    node_ref = event.get("node")
+    if (
+        event.get("class") not in _FILES_EVENT_CLASSES
+        or not isinstance(node_ref, dict)
+        or set(node_ref) != {"id", "path"}
+        or isinstance(node_ref.get("id"), bool)
+        or not isinstance(node_ref.get("id"), int)
+        or node_ref["id"] <= 0
+        or not isinstance(node_ref.get("path"), str)
+    ):
+        return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+
+    event_path = node_ref["path"]
+    expected_prefix = f"/{owner_uid}/files/8020/Eingang/"
+    if not event_path.startswith(expected_prefix) or any(
+        part in {"", ".", ".."} for part in event_path[len(expected_prefix) :].split("/")
+    ):
+        return JSONResponse({"accepted": False, "status": "source_scope_denied"}, status_code=403)
+
+    try:
+        adapter = await create_actor_adapter(signed_uid)
+        node = await adapter.nc.files.by_id(node_ref["id"])
+    except Exception:
+        return JSONResponse(
+            {"accepted": False, "status": "source_lookup_failed"}, status_code=502
+        )
+    if node is None:
+        return JSONResponse({"accepted": False, "status": "source_not_found"}, status_code=404)
+
+    file_id = str(getattr(getattr(node, "info", None), "fileid", ""))
+    actor_path = str(getattr(node, "user_path", ""))
+    etag = str(getattr(node, "etag", ""))
+    current_event_path = f"/{signed_uid}/files{actor_path}"
+    if (
+        file_id != str(node_ref["id"])
+        or current_event_path != event_path
+        or not actor_path.startswith("/8020/Eingang/")
+        or bool(getattr(node, "is_dir", False))
+        or not _FILES_EVENT_ETAG_RE.fullmatch(etag)
+    ):
+        return JSONResponse({"accepted": False, "status": "stale_source"}, status_code=409)
+
+    source = {
+        "kind": "nextcloud_file",
+        "file_id": file_id,
+        "path": actor_path,
+        "etag": etag,
+    }
+    delivery_id = _files_delivery_id(file_id, etag)
+    try:
+        upstream_status, upstream = await _forward_source_event(
+            event_type="files", source=source, delivery_id=delivery_id
+        )
+    except Exception:
+        return JSONResponse(
+            {"accepted": False, "status": "event_forwarding_failed"},
+            status_code=503,
+        )
+    duplicate = upstream_status == 200 and upstream.get("status") == "duplicate"
+    if upstream_status == 200 and not duplicate:
+        return JSONResponse(
+            {"accepted": False, "status": "event_forwarding_rejected"},
+            status_code=502,
+        )
+    return JSONResponse(
+        {
+            "accepted": True,
+            "status": "duplicate" if duplicate else "accepted",
+            "delivery_id": delivery_id,
+        },
+        status_code=200 if duplicate else 202,
+    )
 
 
 @APP.post("/events/mail/new-message")

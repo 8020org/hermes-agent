@@ -69,6 +69,7 @@ class Info:
     permissions: str = "RGDNVWCK"
     content_length: int = 6
     content_type: str = "text/plain"
+    fileid: int = 42
 
 
 class Node:
@@ -200,6 +201,34 @@ class SchemaParityTests(unittest.TestCase):
 
 
 class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def files_event_payload(
+        *,
+        uid="georg",
+        event_class=r"OCP\Files\Events\Node\NodeCreatedEvent",
+        path="/georg/files/8020/Eingang/rechnung.pdf",
+        file_id=42,
+    ):
+        return {
+            "event": {
+                "class": event_class,
+                "node": {"id": file_id, "path": path},
+            },
+            "user": {"uid": uid, "displayName": "Georg Hans"},
+            "time": 1_783_779_000,
+            "authentication": {},
+        }
+
+    @staticmethod
+    def files_event_adapter(*, etag='"etag-1"', path="/8020/Eingang/rechnung.pdf"):
+        node = Node(path=path, file_id="42")
+        node.etag = etag
+        adapter = Mock()
+        adapter.nc = Mock()
+        adapter.nc.files = Mock()
+        adapter.nc.files.by_id = AsyncMock(return_value=node)
+        return adapter
+
     async def test_source_forwarder_uses_timestamped_hmac_and_stable_delivery_id(self):
         response = Mock(status_code=202)
         response.json.return_value = {"status": "accepted"}
@@ -323,6 +352,132 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
                 make_request(invalid, username="georg")
             )
         self.assertEqual(rejected.status_code, 400)
+
+    async def test_files_event_rejects_forged_uid_and_unconfigured_or_wrong_owner(self):
+        payload = self.files_event_payload(uid="mallory")
+        with patch.dict("os.environ", {"NEXTCLOUD_8020_AUTOMATION_OWNER": "georg"}):
+            forged = await main.files_source_event(
+                make_request(payload, username="georg", path="/events/files")
+            )
+        self.assertEqual(forged.status_code, 403)
+
+        with patch.dict("os.environ", {}, clear=True):
+            unconfigured = await main.files_source_event(
+                make_request(self.files_event_payload(), username="georg", path="/events/files")
+            )
+        self.assertEqual(unconfigured.status_code, 503)
+
+        with patch.dict("os.environ", {"NEXTCLOUD_8020_AUTOMATION_OWNER": "admin"}):
+            wrong_owner = await main.files_source_event(
+                make_request(self.files_event_payload(), username="georg", path="/events/files")
+            )
+        self.assertEqual(wrong_owner.status_code, 403)
+
+    async def test_files_event_rejects_oversized_and_open_schema_payloads(self):
+        owner = {"NEXTCLOUD_8020_AUTOMATION_OWNER": "georg"}
+        oversized = self.files_event_payload()
+        oversized["authentication"] = {"padding": "x" * main._FILES_EVENT_MAX_BYTES}
+        open_schema = self.files_event_payload()
+        open_schema["actor"] = "nc:mallory"
+        with patch.dict("os.environ", owner):
+            too_large = await main.files_source_event(
+                make_request(oversized, username="georg", path="/events/files")
+            )
+            extra_field = await main.files_source_event(
+                make_request(open_schema, username="georg", path="/events/files")
+            )
+        self.assertEqual(too_large.status_code, 400)
+        self.assertEqual(extra_field.status_code, 400)
+
+    async def test_files_event_rejects_class_path_traversal_and_stale_reference(self):
+        owner = {"NEXTCLOUD_8020_AUTOMATION_OWNER": "georg"}
+        with patch.dict("os.environ", owner):
+            wrong_class = await main.files_source_event(
+                make_request(
+                    self.files_event_payload(
+                        event_class=r"OCP\Files\Events\Node\NodeDeletedEvent"
+                    ),
+                    username="georg",
+                    path="/events/files",
+                )
+            )
+            traversal = await main.files_source_event(
+                make_request(
+                    self.files_event_payload(
+                        path="/georg/files/8020/Eingang/../Unternehmen.md"
+                    ),
+                    username="georg",
+                    path="/events/files",
+                )
+            )
+        self.assertEqual(wrong_class.status_code, 400)
+        self.assertEqual(traversal.status_code, 403)
+
+        stale = self.files_event_adapter(path="/8020/Eingang/andere.pdf")
+        with (
+            patch.dict("os.environ", owner),
+            patch.object(main, "create_actor_adapter", AsyncMock(return_value=stale)),
+        ):
+            response = await main.files_source_event(
+                make_request(self.files_event_payload(), username="georg", path="/events/files")
+            )
+        self.assertEqual(response.status_code, 409)
+
+    async def test_files_event_refetches_actor_file_and_normalizes_without_actor_or_content(self):
+        adapter = self.files_event_adapter()
+        forward = AsyncMock(return_value=(202, {"status": "accepted"}))
+        with (
+            patch.dict("os.environ", {"NEXTCLOUD_8020_AUTOMATION_OWNER": "georg"}),
+            patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)) as factory,
+            patch.object(main, "_forward_source_event", forward),
+        ):
+            response = await main.files_source_event(
+                make_request(self.files_event_payload(), username="georg", path="/events/files")
+            )
+        self.assertEqual(response.status_code, 202)
+        factory.assert_awaited_once_with("georg")
+        adapter.nc.files.by_id.assert_awaited_once_with(42)
+        call = forward.await_args.kwargs
+        self.assertEqual(call["event_type"], "files")
+        self.assertEqual(
+            call["source"],
+            {
+                "kind": "nextcloud_file",
+                "file_id": "42",
+                "path": "/8020/Eingang/rechnung.pdf",
+                "etag": '"etag-1"',
+            },
+        )
+        serialized = json.dumps(call["source"])
+        self.assertNotIn("actor", serialized)
+        self.assertNotIn("content", serialized)
+
+    async def test_files_delivery_is_same_for_created_written_state_and_changes_with_etag(self):
+        owner = {"NEXTCLOUD_8020_AUTOMATION_OWNER": "georg"}
+        delivery_ids = []
+        for event_class, etag in (
+            (r"OCP\Files\Events\Node\NodeCreatedEvent", '"etag-1"'),
+            (r"OCP\Files\Events\Node\NodeWrittenEvent", '"etag-1"'),
+            (r"OCP\Files\Events\Node\NodeWrittenEvent", '"etag-2"'),
+        ):
+            adapter = self.files_event_adapter(etag=etag)
+            forward = AsyncMock(return_value=(202, {"status": "accepted"}))
+            with (
+                patch.dict("os.environ", owner),
+                patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)),
+                patch.object(main, "_forward_source_event", forward),
+            ):
+                response = await main.files_source_event(
+                    make_request(
+                        self.files_event_payload(event_class=event_class),
+                        username="georg",
+                        path="/events/files",
+                    )
+                )
+            self.assertEqual(response.status_code, 202)
+            delivery_ids.append(forward.await_args.kwargs["delivery_id"])
+        self.assertEqual(delivery_ids[0], delivery_ids[1])
+        self.assertNotEqual(delivery_ids[1], delivery_ids[2])
 
 
 class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
