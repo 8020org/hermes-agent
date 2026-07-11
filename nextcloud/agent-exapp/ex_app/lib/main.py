@@ -194,11 +194,6 @@ if AppAPIAuthMiddleware is not None and (
     APP.add_middleware(AppAPIAuthMiddleware, disable_for=["internal/nextcloud*"])
 
 
-@APP.get("/heartbeat")
-async def heartbeat() -> dict[str, str]:
-    return {"status": "ok"}
-
-
 @APP.get("/health")
 async def health() -> dict[str, str | bool]:
     return {
@@ -208,18 +203,6 @@ async def health() -> dict[str, str | bool]:
         "runtime_bridge": bool(BRIDGE_URL),
         "runtime_configured": bool(RUNTIME_URL),
     }
-
-
-@APP.post("/init")
-async def init() -> dict[str, str]:
-    return {}
-
-
-@APP.put("/enabled")
-async def enabled(enabled: bool, request: Request) -> JSONResponse:
-    # AppAPI's default handler shape is {"error": ""}; keep that contract.
-    return JSONResponse(content={"error": ""})
-
 
 def _secret_from_env(name: str, file_name: str) -> str:
     direct = os.getenv(name, "").strip()
