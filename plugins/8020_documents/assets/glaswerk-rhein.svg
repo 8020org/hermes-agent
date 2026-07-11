@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 96" role="img" aria-label="Glaswerk Rhein">
+  <rect width="420" height="96" rx="12" fill="#12384a"/>
+  <path d="M24 69 47 26h30L54 69H24Zm47 0 23-43h14L85 69H71Z" fill="#58c5c7"/>
+  <text x="128" y="48" font-family="DejaVu Sans, sans-serif" font-size="27" font-weight="700" fill="#fff">GLASWERK</text>
+  <text x="129" y="70" font-family="DejaVu Sans, sans-serif" font-size="17" letter-spacing="5" fill="#58c5c7">RHEIN</text>
+</svg>

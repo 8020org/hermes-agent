@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import importlib
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+from gateway.session_context import reset_session_vars, set_session_vars
+
+
+documents = importlib.import_module("plugins.8020_documents")
+renderer = importlib.import_module("plugins.8020_documents.renderer")
+schemas = importlib.import_module("plugins.8020_documents.schemas")
+
+
+def valid_offer() -> dict:
+    return {
+        "case_id": "V-20260710-A7K3",
+        "customer": {
+            "name": "Anna Becker",
+            "email": "anna.becker@example.test",
+            "phone": "+49 221 5550102",
+            "street": "Kundinnenweg 8",
+            "postal_code": "50667",
+            "city": "Köln",
+        },
+        "vehicle": {
+            "make": "Volkswagen",
+            "model": "Golf VIII",
+            "registration_plate": "K-AB 8020",
+            "vin": "WVWZZZCDZPW123456",
+        },
+        "insurer": {"name": "Rheinland Versicherung AG", "claim_number": "S-2026-8020"},
+        "issue_date": "2026-07-10",
+        "effective_date": "2026-07-10",
+        "valid_until": "2026-07-31",
+        "line_items": [
+            {"description": "Frontscheibe mit Sensorhalter", "quantity": "1", "unit": "Stück", "unit_net": "620.00", "net": "620.00"},
+            {"description": "Aus- und Einbau", "quantity": "2.5", "unit": "Stunde", "unit_net": "88.00", "net": "220.00"},
+            {"description": "ADAS-Kalibrierung", "quantity": "1", "unit": "Pauschale", "unit_net": "160.00", "net": "160.00"},
+        ],
+        "totals": {"net": "1000.00", "vat_rate": "19.00", "vat": "190.00", "gross": "1190.00", "currency": "EUR"},
+        "terms": ["Preisbindung bis zum angegebenen Gültigkeitsdatum.", "Termin nach gemeinsamer Abstimmung."],
+    }
+
+
+class FakeContext:
+    def __init__(self):
+        self.calls = []
+
+    def register_tool(self, **kwargs):
+        self.calls.append(kwargs)
+
+
+def _walk_objects(schema: dict):
+    if schema.get("type") == "object":
+        yield schema
+        for child in schema.get("properties", {}).values():
+            yield from _walk_objects(child)
+    elif schema.get("type") == "array":
+        yield from _walk_objects(schema["items"])
+
+
+def test_manifest_and_registration_expose_exactly_one_tool():
+    manifest = yaml.safe_load(Path(documents.__file__).with_name("plugin.yaml").read_text(encoding="utf-8"))
+    assert manifest["kind"] == "standalone"
+    assert manifest["provides_tools"] == ["render_offer_pdf"]
+    ctx = FakeContext()
+    documents.register(ctx)
+    assert len(ctx.calls) == 1
+    assert ctx.calls[0]["name"] == "render_offer_pdf"
+    assert ctx.calls[0]["toolset"] == "8020_documents"
+    assert ctx.calls[0]["check_fn"] is renderer.renderer_available
+
+
+def test_schema_is_closed_at_every_object_and_has_no_dangerous_argument_ceiling():
+    parameters = schemas.RENDER_OFFER_PDF["parameters"]
+    assert all(node["additionalProperties"] is False for node in _walk_objects(parameters))
+    serialized = json.dumps(parameters, ensure_ascii=False, sort_keys=True).lower()
+    for forbidden in ("html", "css", "remote", "resource", "shell", "actor", "url", "header"):
+        assert f'"{forbidden}"' not in serialized
+    property_names = set()
+    for node in _walk_objects(parameters):
+        property_names.update(node.get("properties", {}))
+    assert property_names.isdisjoint(
+        {"html", "css", "remote", "resource", "path", "shell", "actor", "url", "header", "headers"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        (lambda offer: offer["totals"].update(net="999.99"), "Positionssumme"),
+        (lambda offer: offer["totals"].update(vat="189.99"), "Umsatzsteuersatz"),
+        (lambda offer: offer["totals"].update(gross="1189.99"), r"Netto \+ Umsatzsteuer"),
+        (lambda offer: offer["line_items"][0].update(net="619.99"), "Menge × Einzelpreis"),
+        (lambda offer: offer["totals"].update(currency="USD"), "EUR"),
+        (lambda offer: offer.update(case_id="V-20260710-../../etc"), "case_id"),
+        (lambda offer: offer.update(output_path="/tmp/evil.pdf"), "ungültige Felder"),
+        (lambda offer: offer.update(issue_date="2025-07-10"), "Jahr der case_id"),
+    ],
+)
+def test_validation_rejects_bad_totals_traversal_and_forbidden_fields(mutation, message):
+    offer = valid_offer()
+    mutation(offer)
+    with pytest.raises(renderer.OfferValidationError, match=message):
+        renderer.validate_offer(offer)
+
+
+def test_decimal_validation_rejects_float_exponent_nan_and_excess_precision():
+    for value in (1000.0, "1e3", "NaN", "1000.000"):
+        offer = valid_offer()
+        offer["totals"]["net"] = value
+        with pytest.raises(renderer.OfferValidationError):
+            renderer.validate_offer(offer)
+
+
+def test_actor_is_only_read_from_trusted_session_environment(monkeypatch, tmp_path):
+    monkeypatch.setattr(renderer, "WORKSPACE_ROOTS", {"nc:georg": tmp_path})
+    monkeypatch.setattr(renderer, "_render_bytes", lambda _offer: b"%PDF-1.7\nfixture\n%%EOF\n")
+    try:
+        set_session_vars(user_id="")
+        with pytest.raises(PermissionError):
+            renderer.render_offer(valid_offer())
+        set_session_vars(user_id="nc:admin")
+        with pytest.raises(PermissionError):
+            renderer.render_offer(valid_offer())
+        monkeypatch.setenv("HERMES_SESSION_USER_ID", "nc:admin")
+        set_session_vars(user_id="nc:georg")
+        assert renderer.render_offer(valid_offer())["status"] == "created"
+        injected = valid_offer()
+        injected["actor"] = "nc:georg"
+        with pytest.raises(renderer.OfferValidationError):
+            renderer.render_offer(injected)
+    finally:
+        reset_session_vars()
+
+
+def test_validation_and_render_failure_leave_workspace_untouched(monkeypatch, tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(renderer, "WORKSPACE_ROOTS", {"nc:georg": workspace})
+    try:
+        set_session_vars(user_id="nc:georg")
+        bad = valid_offer()
+        bad["totals"]["gross"] = "1.00"
+        with pytest.raises(renderer.OfferValidationError):
+            renderer.render_offer(bad)
+        assert list(workspace.iterdir()) == []
+
+        monkeypatch.setattr(renderer, "_render_bytes", lambda _offer: (_ for _ in ()).throw(RuntimeError("boom")))
+        with pytest.raises(RuntimeError, match="boom"):
+            renderer.render_offer(valid_offer())
+        assert list(workspace.iterdir()) == []
+    finally:
+        reset_session_vars()
+
+
+def test_replay_is_noop_and_changed_semantics_replace_single_canonical_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(renderer, "WORKSPACE_ROOTS", {"nc:georg": tmp_path})
+    monkeypatch.setattr(
+        renderer,
+        "_render_bytes",
+        lambda offer: b"%PDF-1.7\n" + json.dumps(offer, sort_keys=True).encode() + b"\n%%EOF\n",
+    )
+    try:
+        set_session_vars(user_id="nc:georg")
+        first = renderer.render_offer(valid_offer())
+        replay = renderer.render_offer(valid_offer())
+        assert first["status"] == "created"
+        assert replay["status"] == "unchanged"
+        assert first["sha256"] == replay["sha256"]
+
+        changed = valid_offer()
+        changed["terms"][1] = "Termin nach schriftlicher Abstimmung."
+        update = renderer.render_offer(changed)
+        assert update["status"] == "updated"
+        assert update["sha256"] != first["sha256"]
+        pdfs = list(tmp_path.rglob("*.pdf"))
+        assert len(pdfs) == 1
+        assert update["path"] == "/8020/Vorgänge/2026/V-20260710-A7K3/Dokumente/Angebot-V-20260710-A7K3.pdf"
+        assert "nc_file_find" in update["next_step"]
+    finally:
+        reset_session_vars()
+
+
+def test_external_and_filesystem_resource_fetch_is_denied():
+    for address in ("https://example.invalid/logo.svg", "file:///etc/passwd", "/etc/passwd"):
+        with pytest.raises(ValueError, match="disabled"):
+            renderer._deny_external_fetch(address)

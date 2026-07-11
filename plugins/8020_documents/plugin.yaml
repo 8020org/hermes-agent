@@ -1,0 +1,7 @@
+name: 8020_documents
+version: 0.1.0
+description: "Closed, deterministic business-document rendering for 8020."
+author: 8020
+kind: standalone
+provides_tools:
+  - render_offer_pdf
