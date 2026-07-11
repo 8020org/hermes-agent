@@ -20,18 +20,12 @@ class FakeNextcloud:
 
 
 class WebhookRegistrationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_lifespan_maps_one_sdk_enabled_handler(self):
-        original_routes = list(main.APP.router.routes)
-        try:
-            async with main.lifespan(main.APP):
-                enabled_routes = [
-                    route
-                    for route in main.APP.router.routes
-                    if getattr(route, "path", None) == "/enabled"
-                ]
-                self.assertEqual(1, len(enabled_routes))
-        finally:
-            main.APP.router.routes[:] = original_routes
+    async def test_sdk_lifecycle_routes_precede_proxy_catch_all(self):
+        paths = [getattr(route, "path", None) for route in main.APP.router.routes]
+        catch_all = paths.index("/{path:path}")
+        for lifecycle_path in ("/heartbeat", "/init", "/enabled"):
+            self.assertEqual(1, paths.count(lifecycle_path))
+            self.assertLess(paths.index(lifecycle_path), catch_all)
 
     async def test_creates_app_owned_native_file_hooks(self):
         nc = FakeNextcloud()

@@ -7,7 +7,6 @@ import logging
 import os
 import re
 import time
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
@@ -179,14 +178,13 @@ async def enabled_handler(enabled: bool, nc: Any) -> str:
     return ""
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    if set_handlers is not None:
-        set_handlers(app, enabled_handler)
-    yield
+APP = FastAPI(title=APP_NAME)
 
-
-APP = FastAPI(title=APP_NAME, lifespan=lifespan)
+# Register AppAPI lifecycle routes before the agent proxy catch-all below.
+# FastAPI resolves routes in declaration order, so deferring this to lifespan
+# would make /heartbeat, /init and /enabled unreachable behind that catch-all.
+if set_handlers is not None:
+    set_handlers(APP, enabled_handler)
 
 if AppAPIAuthMiddleware is not None and (
     AUTH_MODE == "required" or (AUTH_MODE == "auto" and _has_nextcloud_app_config())
