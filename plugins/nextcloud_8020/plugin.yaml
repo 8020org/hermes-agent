@@ -1,0 +1,16 @@
+name: nextcloud_8020
+version: 0.1.0
+description: "Actor-scoped semantic Nextcloud tools for the 8020 product."
+author: 8020
+kind: standalone
+provides_tools:
+  - nc_file_find
+  - nc_file_read
+  - nc_file_write
+  - nc_mail_find
+  - nc_mail_get
+  - nc_mail_draft
+  - nc_contact_upsert
+  - nc_calendar_upsert
+  - nc_deck_card_upsert
+  - nc_notify
