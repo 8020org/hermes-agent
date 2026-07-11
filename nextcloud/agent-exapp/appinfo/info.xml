@@ -11,7 +11,7 @@
         Later slices move the full Agent runtime, web UI, session adapter, and Nextcloud-aware tools
         behind this External App package so /apps/agent can be served by AppAPI/HaRP rather than a PHP proxy.
     ]]></description>
-    <version>0.1.1</version>
+    <version>0.2.2</version>
     <licence>MIT</licence>
     <author>8020</author>
     <namespace>AgentBackend</namespace>
@@ -24,7 +24,7 @@
         <docker-install>
             <registry>localhost</registry>
             <image>8020-agent-backend</image>
-            <image-tag>20260709-route-parity</image-tag>
+            <image-tag>4de31a7623e9d134d6b19a5276a4c2ecde018489</image-tag>
         </docker-install>
         <environment-variables>
             <variable>
@@ -75,6 +75,36 @@
                 <name>AGENT_BRIDGE_INTERNAL_TOKEN</name>
                 <display-name>Bridge token</display-name>
                 <description>Server-side bearer token for bridge API calls.</description>
+            </variable>
+            <variable>
+                <name>NEXTCLOUD_8020_BIND_HOST</name>
+                <display-name>Internal semantic adapter bind host</display-name>
+                <description>Container-only bind host used by the trusted Hermes semantic adapter.</description>
+                <default>0.0.0.0</default>
+            </variable>
+            <variable>
+                <name>NEXTCLOUD_8020_MAIL_VERSION</name>
+                <display-name>Validated Mail compatibility version</display-name>
+                <description>Exact Nextcloud Mail version approved for the private draft compatibility seam.</description>
+                <default>5.10.7</default>
+            </variable>
+            <variable>
+                <name>NEXTCLOUD_8020_CAPABILITY_USER</name>
+                <display-name>Capability probe user</display-name>
+                <description>Existing non-admin automation owner used only for read-only app availability probes.</description>
+                <default>georg</default>
+            </variable>
+            <variable>
+                <name>NEXTCLOUD_8020_WEBHOOK_URL</name>
+                <display-name>Hermes source-event webhook</display-name>
+                <description>Fixed private Hermes HMAC route for normalized Nextcloud source references.</description>
+                <default>http://hermes:8644/webhooks/nextcloud-8020</default>
+            </variable>
+            <variable>
+                <name>NEXTCLOUD_8020_AUTOMATION_OWNER</name>
+                <display-name>Nextcloud source-event owner</display-name>
+                <description>Configured Nextcloud user allowed to originate actor-verified source events.</description>
+                <default>georg</default>
             </variable>
         </environment-variables>
         <routes>
