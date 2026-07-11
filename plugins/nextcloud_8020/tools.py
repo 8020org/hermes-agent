@@ -19,12 +19,20 @@ def nc_file_write(args: dict[str, Any], **_: Any) -> str:
     return call("nc_file_write", args)
 
 
+def nc_file_move(args: dict[str, Any], **_: Any) -> str:
+    return call("nc_file_move", args)
+
+
 def nc_mail_find(args: dict[str, Any], **_: Any) -> str:
     return call("nc_mail_find", args)
 
 
 def nc_mail_get(args: dict[str, Any], **_: Any) -> str:
     return call("nc_mail_get", args)
+
+
+def nc_mail_attachment_save(args: dict[str, Any], **_: Any) -> str:
+    return call("nc_mail_attachment_save", args)
 
 
 def nc_mail_draft(args: dict[str, Any], **_: Any) -> str:

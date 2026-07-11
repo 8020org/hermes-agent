@@ -70,6 +70,12 @@ OPERATIONS: dict[str, Operation] = {
         frozenset({"path", "content"}),
         "files",
     ),
+    "nc_file_move": Operation(
+        "file_move",
+        frozenset({"file_id", "target_path", "if_match"}),
+        frozenset({"file_id", "target_path", "if_match"}),
+        "files",
+    ),
     "nc_mail_find": Operation(
         "mail_find",
         frozenset({"account_id", "mailbox_id", "message_id", "query", "limit"}),
@@ -78,6 +84,12 @@ OPERATIONS: dict[str, Operation] = {
     "nc_mail_get": Operation(
         "mail_get", frozenset({"message_ref", "include_body", "include_thread", "include_source", "attachment_id"}),
         frozenset({"message_ref"}), "mail"
+    ),
+    "nc_mail_attachment_save": Operation(
+        "mail_attachment_save",
+        frozenset({"message_ref", "attachment_id", "target_directory", "filename"}),
+        frozenset({"message_ref", "attachment_id", "target_directory", "filename"}),
+        "mail",
     ),
     "nc_mail_draft": Operation(
         "mail_draft",
@@ -319,13 +331,18 @@ class NextcloudSemanticAdapter:
         # even when the model-facing schema requests a larger upper bound.
         effective_max_bytes = min(max_bytes, 1024 * 1024)
         bounded = content[:effective_max_bytes]
-        return {
+        result = {
             "file": _node(node),
             "content_base64": base64.b64encode(bounded).decode("ascii"),
             "content_bytes": len(bounded),
             "max_bytes_applied": effective_max_bytes,
             "truncated": len(content) > effective_max_bytes,
         }
+        try:
+            result["content_text"] = bounded.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+        return result
 
     async def _dav_request(
         self, method: str, path: str, *, content: bytes | str, headers: dict[str, str]
@@ -365,12 +382,68 @@ class NextcloudSemanticAdapter:
             "Content-Type": content_type,
         }
         user = await self.nc._session.user
+        if create:
+            await self._ensure_parent_directories(path, user)
         dav_path = f"files/{user}/{path.removeprefix('/')}"
         await self._dav_request("PUT", dav_path, content=content, headers=headers)
         node = await self.nc.files.by_path(path)
         if node is None:
             raise AdapterError("nextcloud_error", "Nextcloud wrote the file but metadata is unavailable", status_code=502)
         return {"file": _node(node), "created": create}
+
+    async def _ensure_parent_directories(self, path: str, user: str) -> None:
+        parts = path.removeprefix("/").split("/")[:-1]
+        for index in range(1, len(parts) + 1):
+            current = "/" + "/".join(parts[:index])
+            existing = await self.nc.files.by_path(current)
+            if existing is not None:
+                if not bool(getattr(existing, "is_dir", False)):
+                    raise AdapterError("invalid_target", "a parent path is not a directory", status_code=409)
+                continue
+            self.nc._session.init_adapter_dav()
+            response = await self.nc._session.adapter_dav.request(
+                "MKCOL",
+                quote(f"files/{user}/{current.removeprefix('/')}", safe="/"),
+                data=b"",
+                headers={},
+                allow_redirects=False,
+            )
+            if response.status_code not in {201, 405}:
+                if response.status_code in {401, 403}:
+                    raise AdapterError("permission_denied", "Nextcloud denied folder creation", status_code=403)
+                raise AdapterError("nextcloud_error", "Nextcloud rejected folder creation", status_code=502)
+
+    async def file_move(self, args: dict[str, Any]) -> dict[str, Any]:
+        file_id = _require_type(args["file_id"], str, "file_id")
+        source = await self.nc.files.by_id(file_id)
+        if source is None or bool(getattr(source, "is_dir", False)):
+            raise AdapterError("not_found", "The source file was not found", status_code=404)
+        if str(getattr(source, "etag", "")) != _etag(args["if_match"]):
+            raise AdapterError("etag_conflict", "The resource changed; refresh and retry", status_code=409)
+        target_path = _safe_path(args["target_path"], "target_path")
+        if await self.nc.files.by_path(target_path) is not None:
+            raise AdapterError("target_exists", "The canonical target already exists", status_code=409)
+        user = await self.nc._session.user
+        await self._ensure_parent_directories(target_path, user)
+        source_path = _safe_path(getattr(source, "user_path", ""), "source_path")
+        nextcloud_url = os.environ.get("NEXTCLOUD_URL", "").rstrip("/")
+        if not nextcloud_url:
+            raise AdapterError("adapter_not_configured", "Nextcloud URL is unavailable", status_code=503)
+        destination = (
+            nextcloud_url
+            + "/remote.php/dav/"
+            + quote(f"files/{user}/{target_path.removeprefix('/')}", safe="/")
+        )
+        await self._dav_request(
+            "MOVE",
+            f"files/{user}/{source_path.removeprefix('/')}",
+            content=b"",
+            headers={"Destination": destination, "Overwrite": "F", "If-Match": _etag(args["if_match"])},
+        )
+        moved = await self.nc.files.by_path(target_path)
+        if moved is None or str(getattr(moved, "file_id", "")) != file_id:
+            raise AdapterError("nextcloud_error", "Nextcloud moved the file but stable identity was not preserved", status_code=502)
+        return {"file": _node(moved), "source_path": source_path, "moved": True}
 
     async def mail_find(self, args: dict[str, Any]) -> dict[str, Any]:
         account_id = _optional_int(args, "account_id")
@@ -428,6 +501,52 @@ class NextcloudSemanticAdapter:
                 "GET", f"{base}/attachment/{quote(attachment_id, safe='')}"
             )
         return result
+
+    async def mail_attachment_save(self, args: dict[str, Any]) -> dict[str, Any]:
+        message_ref = _require_type(args["message_ref"], str, "message_ref")
+        match = re.fullmatch(r"mail:([1-9][0-9]*)", message_ref)
+        if match is None:
+            raise AdapterError("invalid_arguments", "message_ref must be a reference returned by nc_mail_find")
+        attachment_id = _require_type(args["attachment_id"], str, "attachment_id")
+        if not _ATTACHMENT_ID_RE.fullmatch(attachment_id):
+            raise AdapterError("invalid_arguments", "attachment_id is invalid")
+        target_directory = _safe_path(args["target_directory"], "target_directory")
+        if not re.fullmatch(
+            r"/8020/Vorgänge/[0-9]{4}/V-[0-9]{8}-[A-Z0-9]{4,12}/Dokumente",
+            target_directory,
+        ):
+            raise AdapterError("invalid_arguments", "target_directory is not a canonical case document folder")
+        filename = _require_type(args["filename"], str, "filename").strip()
+        if (
+            not filename
+            or len(filename) > 255
+            or filename in {".", ".."}
+            or "/" in filename
+            or "\\" in filename
+        ):
+            raise AdapterError("invalid_arguments", "filename must be one safe basename")
+        target = target_directory.rstrip("/") + "/" + filename
+        existing = await self.nc.files.by_path(target)
+        if existing is not None:
+            if bool(getattr(existing, "is_dir", False)):
+                raise AdapterError("invalid_target", "the attachment target is a directory", status_code=409)
+            return {"file": _node(existing), "created": False}
+        directory = await self.nc.files.by_path(target_directory)
+        if directory is None or not bool(getattr(directory, "is_dir", False)):
+            raise AdapterError("invalid_target", "the case document directory does not exist", status_code=404)
+        await self.nc.ocs(
+            "POST",
+            f"/index.php/apps/mail/api/messages/{match.group(1)}/attachment/{quote(attachment_id, safe='')}",
+            json={"targetPath": target_directory},
+        )
+        saved = await self.nc.files.by_path(target)
+        if saved is None or bool(getattr(saved, "is_dir", False)):
+            raise AdapterError(
+                "mail_attachment_save_failed",
+                "Mail did not create the expected attachment file",
+                status_code=502,
+            )
+        return {"file": _node(saved), "created": True}
 
     def _recipients(self, value: Any, field: str) -> list[dict[str, str]]:
         if value is None:

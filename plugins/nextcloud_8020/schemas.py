@@ -52,6 +52,17 @@ NC_FILE_WRITE = _schema(
     ["path", "content"],
 )
 
+NC_FILE_MOVE = _schema(
+    "nc_file_move",
+    "Move one accessible source file to its canonical internal 8020 path while preserving its Nextcloud file identity.",
+    {
+        "file_id": {"type": "string", "description": "Stable Nextcloud file identifier of the source."},
+        "target_path": {"type": "string", "description": "Canonical destination path visible to the current user."},
+        "if_match": {"type": "string", "description": "Required current source ETag."},
+    },
+    ["file_id", "target_path", "if_match"],
+)
+
 NC_MAIL_FIND = _schema(
     "nc_mail_find",
     "Find accessible Nextcloud Mail accounts, mailboxes, or messages by stable mail references.",
@@ -75,6 +86,18 @@ NC_MAIL_GET = _schema(
         "attachment_id": {"type": "string", "description": "Optional attachment identifier from the message."},
     },
     ["message_ref"],
+)
+
+NC_MAIL_ATTACHMENT_SAVE = _schema(
+    "nc_mail_attachment_save",
+    "Save one Mail attachment through Nextcloud Mail into an existing canonical case document folder.",
+    {
+        "message_ref": {"type": "string", "description": "Stable Mail message reference returned by nc_mail_find."},
+        "attachment_id": {"type": "string", "description": "Attachment identifier returned by nc_mail_get."},
+        "target_directory": {"type": "string", "description": "Existing /8020/Vorgänge/.../Dokumente directory."},
+        "filename": {"type": "string", "description": "Expected attachment filename without path separators."},
+    },
+    ["message_ref", "attachment_id", "target_directory", "filename"],
 )
 
 _RECIPIENT = {

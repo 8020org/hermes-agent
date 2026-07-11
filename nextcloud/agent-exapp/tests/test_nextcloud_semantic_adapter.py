@@ -89,6 +89,14 @@ class FakeFiles:
         self.nodes = {
             "42": Node(),
             "/8020/example.txt": Node(),
+            "/8020": Node(path="/8020", file_id="10", is_dir=True),
+            "/8020/Buchhaltung": Node(path="/8020/Buchhaltung", file_id="11", is_dir=True),
+            "/8020/Buchhaltung/2026": Node(path="/8020/Buchhaltung/2026", file_id="12", is_dir=True),
+            "/8020/Buchhaltung/2026/Belege": Node(path="/8020/Buchhaltung/2026/Belege", file_id="13", is_dir=True),
+            "/8020/Vorgänge": Node(path="/8020/Vorgänge", file_id="14", is_dir=True),
+            "/8020/Vorgänge/2026": Node(path="/8020/Vorgänge/2026", file_id="15", is_dir=True),
+            "/8020/Vorgänge/2026/V-20260710-A7K3": Node(path="/8020/Vorgänge/2026/V-20260710-A7K3", file_id="16", is_dir=True),
+            "/8020/Vorgänge/2026/V-20260710-A7K3/Dokumente": Node(path="/8020/Vorgänge/2026/V-20260710-A7K3/Dokumente", file_id="17", is_dir=True),
         }
         self.find_calls = []
 
@@ -165,6 +173,10 @@ class FakeNC:
 
     async def ocs(self, method, path, **kwargs):
         self.ocs_calls.append((method, path, kwargs))
+        if method == "POST" and "/api/messages/" in path and "/attachment/" in path:
+            target = kwargs["json"]["targetPath"] + "/VIN-Anna-Becker.png"
+            self.files.nodes[target] = Node(path=target, file_id="99", content=b"png")
+            return {}
         if path == "/ocs/v2.php/apps/mail/account/list":
             return [{"id": 1}]
         if path.endswith("/messages"):
@@ -184,8 +196,10 @@ class SchemaParityTests(unittest.TestCase):
             "nc_file_find": schemas.NC_FILE_FIND,
             "nc_file_read": schemas.NC_FILE_READ,
             "nc_file_write": schemas.NC_FILE_WRITE,
+            "nc_file_move": schemas.NC_FILE_MOVE,
             "nc_mail_find": schemas.NC_MAIL_FIND,
             "nc_mail_get": schemas.NC_MAIL_GET,
+            "nc_mail_attachment_save": schemas.NC_MAIL_ATTACHMENT_SAVE,
             "nc_mail_draft": schemas.NC_MAIL_DRAFT,
             "nc_contact_upsert": schemas.NC_CONTACT_UPSERT,
             "nc_calendar_upsert": schemas.NC_CALENDAR_UPSERT,
@@ -496,6 +510,7 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
     async def test_file_read_honors_max_bytes_and_file_write_is_conditional(self):
         read = await self.adapter.dispatch("nc_file_read", {"file_id": "42", "max_bytes": 3})
         self.assertEqual(base64.b64decode(read["content_base64"]), b"abc")
+        self.assertEqual(read["content_text"], "abc")
         self.assertTrue(read["truncated"])
         await self.adapter.dispatch(
             "nc_file_write",
@@ -507,6 +522,37 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         method, path, kwargs = self.nc._session.adapter_dav.calls[-1]
         self.assertEqual((method, path), ("PUT", "files/georg/8020/example.txt"))
         self.assertEqual(kwargs["headers"]["If-Match"], '"etag-1"')
+
+    async def test_file_move_preserves_file_id_and_mail_saves_one_attachment(self):
+        target = "/8020/Buchhaltung/2026/Belege/example.txt"
+
+        async def move_file(*_args, **_kwargs):
+            node = self.nc.files.nodes.pop("/8020/example.txt")
+            node.user_path = target
+            node.full_path = "files/georg" + target
+            self.nc.files.nodes[target] = node
+            return DavResponse(201)
+
+        self.adapter._dav_request = AsyncMock(side_effect=move_file)
+        with patch.dict("os.environ", {"NEXTCLOUD_URL": "https://nextcloud.test"}):
+            moved = await self.adapter.dispatch(
+                "nc_file_move",
+                {"file_id": "42", "target_path": target, "if_match": '"etag-1"'},
+            )
+        self.assertTrue(moved["moved"])
+        self.assertEqual(moved["file"]["file_id"], "42")
+
+        saved = await self.adapter.dispatch(
+            "nc_mail_attachment_save",
+            {
+                "message_ref": "mail:9",
+                "attachment_id": "1.2",
+                "target_directory": "/8020/Vorgänge/2026/V-20260710-A7K3/Dokumente",
+                "filename": "VIN-Anna-Becker.png",
+            },
+        )
+        self.assertTrue(saved["created"])
+        self.assertEqual(saved["file"]["file_id"], "99")
 
     async def test_unknown_file_write_fields_and_unconditional_write_fail_closed(self):
         with self.assertRaises(AdapterError):

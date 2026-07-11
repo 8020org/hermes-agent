@@ -12,8 +12,10 @@ EXPECTED_TOOLS = {
     "nc_file_find",
     "nc_file_read",
     "nc_file_write",
+    "nc_file_move",
     "nc_mail_find",
     "nc_mail_get",
+    "nc_mail_attachment_save",
     "nc_mail_draft",
     "nc_contact_upsert",
     "nc_calendar_upsert",
@@ -35,13 +37,23 @@ def test_manifest_and_registration_expose_exact_closed_surface():
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     assert manifest["kind"] == "standalone"
     assert set(manifest["provides_tools"]) == EXPECTED_TOOLS
-    assert len(manifest["provides_tools"]) == 10
+    assert len(manifest["provides_tools"]) == 12
 
     ctx = FakeContext()
     nextcloud_8020.register(ctx)
     assert {call["name"] for call in ctx.calls} == EXPECTED_TOOLS
-    assert len(ctx.calls) == 10
-    assert {call["toolset"] for call in ctx.calls} == {"nextcloud_8020"}
+    assert len(ctx.calls) == 12
+    by_name = {call["name"]: call["toolset"] for call in ctx.calls}
+    assert {by_name[name] for name in ("nc_file_find", "nc_file_read", "nc_file_write", "nc_file_move")} == {
+        "nextcloud_8020_files"
+    }
+    assert {by_name[name] for name in ("nc_mail_find", "nc_mail_get", "nc_mail_attachment_save", "nc_mail_draft")} == {
+        "nextcloud_8020_mail"
+    }
+    assert by_name["nc_contact_upsert"] == "nextcloud_8020_contacts"
+    assert by_name["nc_calendar_upsert"] == "nextcloud_8020_calendar"
+    assert by_name["nc_deck_card_upsert"] == "nextcloud_8020_deck"
+    assert by_name["nc_notify"] == "nextcloud_8020_notifications"
     assert all(call["check_fn"] is not None for call in ctx.calls)
 
 

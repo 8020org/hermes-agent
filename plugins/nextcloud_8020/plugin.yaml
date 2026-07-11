@@ -7,8 +7,10 @@ provides_tools:
   - nc_file_find
   - nc_file_read
   - nc_file_write
+  - nc_file_move
   - nc_mail_find
   - nc_mail_get
+  - nc_mail_attachment_save
   - nc_mail_draft
   - nc_contact_upsert
   - nc_calendar_upsert

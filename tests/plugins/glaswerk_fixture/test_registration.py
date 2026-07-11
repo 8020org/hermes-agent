@@ -25,7 +25,10 @@ def test_exact_closed_tool_surface_has_no_control_or_transport_inputs():
     context = Context()
     glaswerk_fixture.register(context)
     assert {call["name"] for call in context.calls} == EXPECTED
-    assert {call["toolset"] for call in context.calls} == {"glaswerk_fixture"}
+    by_name = {call["name"]: call["toolset"] for call in context.calls}
+    assert by_name["bank_list_accounts"] == "glaswerk_fixture_bank"
+    assert by_name["bank_list_transactions"] == "glaswerk_fixture_bank"
+    assert by_name["lookup_price"] == "glaswerk_fixture_pricing"
     assert all(call["schema"]["parameters"]["additionalProperties"] is False for call in context.calls)
     rendered = json.dumps([call["schema"] for call in context.calls]).lower()
     for forbidden in ("actor", "user_id", "url", "header", "method", "reset", "advance", "fault", "operator"):
