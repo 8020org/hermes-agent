@@ -24,7 +24,12 @@ from unittest.mock import MagicMock, patch
 from hermes_state import SessionDB
 
 
-def _build_agent_with_db(db: SessionDB, session_id: str, platform: str = "telegram"):
+def _build_agent_with_db(
+    db: SessionDB,
+    session_id: str,
+    platform: str = "telegram",
+    user_id: str | None = None,
+):
     with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
         from run_agent import AIAgent
 
@@ -33,6 +38,7 @@ def _build_agent_with_db(db: SessionDB, session_id: str, platform: str = "telegr
             base_url="https://openrouter.ai/api/v1",
             model="test/model",
             platform=platform,
+            user_id=user_id,
             quiet_mode=True,
             session_db=db,
             session_id=session_id,
@@ -130,3 +136,23 @@ class TestPlatformForwardedAtBoundary:
         kwargs = calls[-1].kwargs
         assert kwargs.get("platform") == "telegram"
         assert kwargs.get("boundary_reason") == "compression"
+
+
+def test_actor_follows_compression_rotation_child(tmp_path: Path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    parent = "PARENT_ACTOR_ROT"
+    db.create_session(parent, source="api_server", user_id="nc:georg")
+    agent = _build_agent_with_db(
+        db,
+        parent,
+        platform="api_server",
+        user_id="nc:georg",
+    )
+
+    agent._compress_context(_msgs(), "sys", approx_tokens=120_000)
+
+    assert agent.session_id != parent
+    child = db.get_session(agent.session_id)
+    assert child is not None
+    assert child["parent_session_id"] == parent
+    assert child["user_id"] == "nc:georg"

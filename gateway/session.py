@@ -176,6 +176,14 @@ class SessionSource:
     parent_chat_id: Optional[str] = None  # Parent channel when chat_id refers to a thread
     message_id: Optional[str] = None  # ID of the triggering message (for pin/reply/react)
     role_authorized: bool = False  # True when adapter granted access via role (not user ID)
+    # Internal, wire-INVISIBLE platform identity retained after a trusted
+    # post-authorization actor binding replaces ``user_id`` with a canonical
+    # application actor (for example Telegram ``123`` -> ``nc:georg``).
+    # Authorization re-entry paths (/retry, busy queues) use this raw value;
+    # sessions, agents, memory, jobs, and tools continue to see only user_id.
+    # Deliberately excluded from to_dict/from_dict so an inbound payload or a
+    # persisted session cannot assert that authorization already happened.
+    platform_user_id: Optional[str] = None
     # Profile this inbound message is routed to in a multiplexing gateway
     # (from the /p/<profile>/ URL prefix or per-credential adapter ownership).
     # None => the gateway's active/default profile. Drives both session-key

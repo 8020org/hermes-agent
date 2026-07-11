@@ -36,6 +36,26 @@ def auth_adapter(session_db):
     return adapter
 
 
+@pytest.fixture
+def actor_adapter(session_db):
+    adapter = APIServerAdapter(PlatformConfig(
+        enabled=True,
+        extra={
+            "key": "sk-test",
+            "trusted_actor_header": "X-8020-Actor",
+        },
+    ))
+    adapter._session_db = session_db
+    return adapter
+
+
+def _actor_headers(actor: str) -> dict[str, str]:
+    return {
+        "Authorization": "Bearer sk-test",
+        "X-8020-Actor": actor,
+    }
+
+
 def _create_session_app(adapter: APIServerAdapter) -> web.Application:
     app = web.Application()
     app.router.add_get("/v1/capabilities", adapter._handle_capabilities)
@@ -48,6 +68,7 @@ def _create_session_app(adapter: APIServerAdapter) -> web.Application:
     app.router.add_post("/api/sessions/{session_id}/fork", adapter._handle_fork_session)
     app.router.add_post("/api/sessions/{session_id}/chat", adapter._handle_session_chat)
     app.router.add_post("/api/sessions/{session_id}/chat/stream", adapter._handle_session_chat_stream)
+    app.router.add_post("/v1/chat/completions", adapter._handle_chat_completions)
     return app
 
 
@@ -97,7 +118,9 @@ async def test_run_agent_binds_api_session_context_for_tool_env(adapter, monkeyp
             observed["context_session_id"] = get_session_env("HERMES_SESSION_ID")
             observed["context_platform"] = get_session_env("HERMES_SESSION_PLATFORM")
             observed["context_session_key"] = get_session_env("HERMES_SESSION_KEY")
+            observed["context_user_id"] = get_session_env("HERMES_SESSION_USER_ID")
             observed["child_session_id"] = _make_run_env({}).get("HERMES_SESSION_ID")
+            observed["child_user_id"] = _make_run_env({}).get("HERMES_SESSION_USER_ID")
             return {"final_response": "ok"}
 
     def fake_create_agent(**kwargs):
@@ -110,6 +133,7 @@ async def test_run_agent_binds_api_session_context_for_tool_env(adapter, monkeyp
         conversation_history=[],
         session_id="request-session",
         gateway_session_key="request-key",
+        user_id="nc:georg",
     )
 
     assert result["session_id"] == "request-session"
@@ -119,7 +143,9 @@ async def test_run_agent_binds_api_session_context_for_tool_env(adapter, monkeyp
         "context_session_id": "request-session",
         "context_platform": "api_server",
         "context_session_key": "request-key",
+        "context_user_id": "nc:georg",
         "child_session_id": "request-session",
+        "child_user_id": "nc:georg",
     }
 
 
@@ -187,6 +213,320 @@ async def test_session_messages_follow_compression_tip(adapter, session_db):
     assert messages["object"] == "list"
     assert messages["session_id"] == "tip-session"
     assert [m["content"] for m in messages["data"]] == ["after compression"]
+
+
+@pytest.mark.asyncio
+async def test_trusted_actor_mode_requires_valid_actor_header(actor_adapter):
+    app = _create_session_app(actor_adapter)
+    async with TestClient(TestServer(app)) as cli:
+        missing = await cli.get(
+            "/api/sessions",
+            headers={"Authorization": "Bearer sk-test"},
+        )
+        invalid = await cli.get(
+            "/api/sessions",
+            headers={
+                "Authorization": "Bearer sk-test",
+                "X-8020-Actor": "x" * 257,
+            },
+        )
+        missing_data = await missing.json()
+        invalid_data = await invalid.json()
+
+    assert missing.status == 403
+    assert missing_data["error"]["code"] == "trusted_actor_required"
+    assert invalid.status == 400
+    assert invalid_data["error"]["code"] == "invalid_trusted_actor"
+
+
+@pytest.mark.asyncio
+async def test_trusted_actor_create_and_list_are_owner_scoped(actor_adapter, session_db):
+    app = _create_session_app(actor_adapter)
+    async with TestClient(TestServer(app)) as cli:
+        georg_create = await cli.post(
+            "/api/sessions",
+            json={"id": "georg-session", "title": "Georg private"},
+            headers=_actor_headers("nc:georg"),
+        )
+        anna_create = await cli.post(
+            "/api/sessions",
+            json={"id": "anna-session", "title": "Anna private"},
+            headers=_actor_headers("nc:anna"),
+        )
+        georg_list = await cli.get(
+            "/api/sessions", headers=_actor_headers("nc:georg")
+        )
+        anna_list = await cli.get(
+            "/api/sessions", headers=_actor_headers("nc:anna")
+        )
+        georg_list_data = await georg_list.json()
+        anna_list_data = await anna_list.json()
+
+    assert georg_create.status == 201
+    assert anna_create.status == 201
+    assert session_db.get_session("georg-session")["user_id"] == "nc:georg"
+    assert session_db.get_session("anna-session")["user_id"] == "nc:anna"
+    assert [s["id"] for s in georg_list_data["data"]] == ["georg-session"]
+    assert [s["id"] for s in anna_list_data["data"]] == ["anna-session"]
+
+
+@pytest.mark.asyncio
+async def test_trusted_actor_can_get_patch_and_delete_own_session(
+    actor_adapter, session_db,
+):
+    session_db.create_session("owned", "api_server", user_id="nc:georg")
+    app = _create_session_app(actor_adapter)
+    async with TestClient(TestServer(app)) as cli:
+        get_response = await cli.get(
+            "/api/sessions/owned", headers=_actor_headers("nc:georg")
+        )
+        patch_response = await cli.patch(
+            "/api/sessions/owned",
+            json={"title": "Mine"},
+            headers=_actor_headers("nc:georg"),
+        )
+        delete_response = await cli.delete(
+            "/api/sessions/owned", headers=_actor_headers("nc:georg")
+        )
+        get_data = await get_response.json()
+        patch_data = await patch_response.json()
+        delete_data = await delete_response.json()
+
+    assert get_response.status == 200
+    assert get_data["session"]["user_id"] == "nc:georg"
+    assert patch_response.status == 200
+    assert patch_data["session"]["title"] == "Mine"
+    assert delete_response.status == 200
+    assert delete_data["deleted"] is True
+    assert session_db.get_session("owned") is None
+
+
+@pytest.mark.asyncio
+async def test_foreign_session_operations_match_missing_404(
+    actor_adapter, session_db,
+):
+    session_db.create_session("anna-private", "api_server", user_id="nc:anna")
+    session_db.append_message("anna-private", "user", "secret")
+    mock_run = AsyncMock()
+    app = _create_session_app(actor_adapter)
+
+    async def _request(cli, operation: str, session_id: str):
+        headers = _actor_headers("nc:georg")
+        if operation == "get":
+            return await cli.get(f"/api/sessions/{session_id}", headers=headers)
+        if operation == "messages":
+            return await cli.get(f"/api/sessions/{session_id}/messages", headers=headers)
+        if operation == "chat":
+            return await cli.post(
+                f"/api/sessions/{session_id}/chat",
+                json={"message": "hello"},
+                headers=headers,
+            )
+        if operation == "fork":
+            return await cli.post(
+                f"/api/sessions/{session_id}/fork", json={}, headers=headers
+            )
+        if operation == "patch":
+            return await cli.patch(
+                f"/api/sessions/{session_id}",
+                json={"title": "stolen"},
+                headers=headers,
+            )
+        if operation == "delete":
+            return await cli.delete(f"/api/sessions/{session_id}", headers=headers)
+        raise AssertionError(operation)
+
+    with patch.object(actor_adapter, "_run_agent", mock_run):
+        async with TestClient(TestServer(app)) as cli:
+            for operation in ("get", "messages", "chat", "fork", "patch", "delete"):
+                foreign = await _request(cli, operation, "anna-private")
+                missing = await _request(cli, operation, "does-not-exist")
+                assert foreign.status == missing.status == 404
+                foreign_error = (await foreign.json())["error"]
+                missing_error = (await missing.json())["error"]
+                assert foreign_error["code"] == missing_error["code"] == "session_not_found"
+
+    mock_run.assert_not_awaited()
+    assert session_db.get_session("anna-private")["title"] is None
+    assert [m["content"] for m in session_db.get_messages("anna-private")] == ["secret"]
+
+
+@pytest.mark.asyncio
+async def test_actor_resume_and_fork_follow_owned_compression_tip(
+    actor_adapter, session_db,
+):
+    session_db.create_session("georg-root", "api_server", user_id="nc:georg")
+    session_db.append_message("georg-root", "user", "before")
+    session_db.end_session("georg-root", "compression")
+    session_db.create_session(
+        "georg-tip",
+        "api_server",
+        user_id="nc:georg",
+        parent_session_id="georg-root",
+    )
+    session_db.append_message("georg-tip", "assistant", "after")
+
+    mock_run = AsyncMock(return_value=(
+        {"final_response": "continued", "session_id": "georg-tip"},
+        {"total_tokens": 1},
+    ))
+    app = _create_session_app(actor_adapter)
+    with patch.object(actor_adapter, "_run_agent", mock_run):
+        async with TestClient(TestServer(app)) as cli:
+            messages = await cli.get(
+                "/api/sessions/georg-root/messages",
+                headers=_actor_headers("nc:georg"),
+            )
+            chat = await cli.post(
+                "/api/sessions/georg-root/chat",
+                json={"message": "continue"},
+                headers=_actor_headers("nc:georg"),
+            )
+            fork = await cli.post(
+                "/api/sessions/georg-root/fork",
+                json={"id": "georg-fork"},
+                headers=_actor_headers("nc:georg"),
+            )
+            messages_data = await messages.json()
+
+    assert messages.status == 200
+    assert messages_data["session_id"] == "georg-tip"
+    assert chat.status == 200
+    assert chat.headers["X-Hermes-Session-Id"] == "georg-tip"
+    _, chat_kwargs = mock_run.call_args
+    assert chat_kwargs["session_id"] == "georg-tip"
+    assert chat_kwargs["user_id"] == "nc:georg"
+    assert [m["content"] for m in chat_kwargs["conversation_history"]] == ["after"]
+    assert fork.status == 201
+    fork_row = session_db.get_session("georg-fork")
+    assert fork_row["parent_session_id"] == "georg-tip"
+    assert fork_row["user_id"] == "nc:georg"
+
+
+@pytest.mark.asyncio
+async def test_actor_resume_rejects_cross_owner_compression_tip(
+    actor_adapter, session_db,
+):
+    session_db.create_session("owned-root", "api_server", user_id="nc:georg")
+    session_db.set_session_title("owned-root", "Georg root")
+    session_db.end_session("owned-root", "compression")
+    session_db.create_session(
+        "foreign-tip",
+        "api_server",
+        user_id="nc:anna",
+        parent_session_id="owned-root",
+    )
+    session_db.set_session_title("foreign-tip", "Anna secret title")
+    session_db.append_message("foreign-tip", "assistant", "anna secret")
+
+    app = _create_session_app(actor_adapter)
+    async with TestClient(TestServer(app)) as cli:
+        response = await cli.get(
+            "/api/sessions/owned-root/messages",
+            headers=_actor_headers("nc:georg"),
+        )
+        listing = await cli.get(
+            "/api/sessions", headers=_actor_headers("nc:georg")
+        )
+        response_data = await response.json()
+        listing_data = await listing.json()
+
+    assert response.status == 404
+    assert response_data["error"]["code"] == "session_not_found"
+    assert [(row["id"], row["title"]) for row in listing_data["data"]] == [
+        ("owned-root", "Georg root")
+    ]
+
+
+def test_list_sessions_rich_filters_actor_in_both_query_paths(session_db):
+    session_db.create_session("georg", "api_server", user_id="nc:georg")
+    session_db.create_session("anna", "api_server", user_id="nc:anna")
+
+    plain = session_db.list_sessions_rich(user_id="nc:georg")
+    active = session_db.list_sessions_rich(
+        user_id="nc:georg", order_by_last_active=True
+    )
+
+    assert [row["id"] for row in plain] == ["georg"]
+    assert [row["id"] for row in active] == ["georg"]
+
+
+@pytest.mark.asyncio
+async def test_v1_continuation_is_actor_scoped_and_follows_compression_tip(
+    actor_adapter, session_db,
+):
+    session_db.create_session("root", "api_server", user_id="nc:georg")
+    session_db.end_session("root", "compression")
+    session_db.create_session(
+        "tip",
+        "api_server",
+        user_id="nc:georg",
+        parent_session_id="root",
+    )
+    session_db.append_message("tip", "assistant", "tip answer")
+    session_db.create_session("anna", "api_server", user_id="nc:anna")
+
+    mock_run = AsyncMock(return_value=(
+        {"final_response": "ok", "session_id": "tip"},
+        {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+    ))
+    app = _create_session_app(actor_adapter)
+    body = {"model": "hermes-agent", "messages": [{"role": "user", "content": "next"}]}
+    with patch.object(actor_adapter, "_run_agent", mock_run):
+        async with TestClient(TestServer(app)) as cli:
+            owner = await cli.post(
+                "/v1/chat/completions",
+                json=body,
+                headers={**_actor_headers("nc:georg"), "X-Hermes-Session-Id": "root"},
+            )
+            foreign = await cli.post(
+                "/v1/chat/completions",
+                json=body,
+                headers={**_actor_headers("nc:georg"), "X-Hermes-Session-Id": "anna"},
+            )
+            missing = await cli.post(
+                "/v1/chat/completions",
+                json=body,
+                headers={**_actor_headers("nc:georg"), "X-Hermes-Session-Id": "missing"},
+            )
+            foreign_data = await foreign.json()
+            missing_data = await missing.json()
+
+    assert owner.status == 200
+    _, kwargs = mock_run.call_args
+    assert kwargs["session_id"] == "tip"
+    assert kwargs["user_id"] == "nc:georg"
+    assert [m["content"] for m in kwargs["conversation_history"]] == ["tip answer"]
+    assert foreign.status == missing.status == 404
+    assert foreign_data["error"]["code"] == "session_not_found"
+    assert missing_data["error"]["code"] == "session_not_found"
+
+
+@pytest.mark.asyncio
+async def test_v1_derived_session_ids_are_actor_scoped(actor_adapter):
+    captured_ids = []
+
+    async def fake_run(**kwargs):
+        captured_ids.append(kwargs["session_id"])
+        return {
+            "final_response": "ok",
+            "session_id": kwargs["session_id"],
+        }, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+    app = _create_session_app(actor_adapter)
+    body = {"model": "hermes-agent", "messages": [{"role": "user", "content": "same first turn"}]}
+    with patch.object(actor_adapter, "_run_agent", side_effect=fake_run):
+        async with TestClient(TestServer(app)) as cli:
+            georg = await cli.post(
+                "/v1/chat/completions", json=body, headers=_actor_headers("nc:georg")
+            )
+            anna = await cli.post(
+                "/v1/chat/completions", json=body, headers=_actor_headers("nc:anna")
+            )
+
+    assert georg.status == anna.status == 200
+    assert len(captured_ids) == 2
+    assert captured_ids[0] != captured_ids[1]
 
 
 @pytest.mark.asyncio

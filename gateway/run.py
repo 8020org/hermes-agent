@@ -3516,6 +3516,69 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             profile=_profile,
         )
 
+    def _bind_authorized_telegram_actor(self, source: SessionSource) -> bool:
+        """Replace an authorized Telegram sender with its configured actor.
+
+        ``platforms.telegram.extra.user_bindings`` is trusted server config
+        mapping raw Telegram user IDs to canonical actors (``nc:<uid>``).
+        When the mapping is absent, upstream behavior is unchanged.  Once the
+        feature is configured it is fail-closed: every admitted Telegram
+        sender must have a valid binding.  The raw ID remains only in the
+        wire-invisible ``platform_user_id`` field for auth re-entry.
+        """
+        if source.platform != Platform.TELEGRAM:
+            return True
+
+        platform_cfg = None
+        try:
+            platform_cfg = (getattr(self.config, "platforms", {}) or {}).get(
+                Platform.TELEGRAM
+            )
+        except Exception:
+            platform_cfg = None
+        extra = getattr(platform_cfg, "extra", {}) if platform_cfg else {}
+        bindings = extra.get("user_bindings") if isinstance(extra, dict) else None
+        if bindings is None:
+            return True
+        if not isinstance(bindings, dict):
+            logger.error(
+                "Telegram user_bindings must be a mapping; refusing actor binding"
+            )
+            return False
+
+        raw_user_id = str(source.platform_user_id or source.user_id or "").strip()
+        actor = next(
+            (
+                configured_actor
+                for configured_user_id, configured_actor in bindings.items()
+                if str(configured_user_id).strip() == raw_user_id
+            ),
+            None,
+        )
+        actor = str(actor or "").strip()
+        if not raw_user_id or not actor.startswith("nc:") or not actor[3:]:
+            logger.warning(
+                "Authorized Telegram user %s has no valid canonical actor binding",
+                raw_user_id or "<missing>",
+            )
+            return False
+        if any(ch.isspace() or ord(ch) < 32 for ch in actor):
+            logger.warning(
+                "Authorized Telegram user %s has an invalid canonical actor binding",
+                raw_user_id,
+            )
+            return False
+
+        source.platform_user_id = raw_user_id
+        source.user_id = actor
+        return True
+
+    @staticmethod
+    def _telegram_transport_user_id(source: SessionSource) -> str:
+        """Return Telegram's raw sender ID for transport-owned state."""
+        raw = getattr(source, "platform_user_id", None)
+        return str(raw or source.user_id or "")
+
     def _telegram_topic_mode_enabled(self, source: SessionSource) -> bool:
         """Return whether Telegram DM topic mode is active for this chat."""
         if source.platform != Platform.TELEGRAM or source.chat_type != "dm":
@@ -3528,7 +3591,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         try:
             raw = session_db.is_telegram_topic_mode_enabled(
                 chat_id=str(source.chat_id),
-                user_id=str(source.user_id),
+                user_id=self._telegram_transport_user_id(source),
             )
         except Exception:
             logger.debug("Failed to read Telegram topic mode state", exc_info=True)
@@ -3627,7 +3690,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         session_db.bind_telegram_topic(
             chat_id=str(source.chat_id),
             thread_id=str(source.thread_id),
-            user_id=str(source.user_id or ""),
+            user_id=self._telegram_transport_user_id(source),
             session_key=session_entry.session_key,
             session_id=session_entry.session_id,
         )
@@ -3703,7 +3766,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return None
         if not bindings:
             return None
-        user_id = str(source.user_id)
+        user_id = self._telegram_transport_user_id(source)
         for b in bindings:  # newest-first
             if str(b.get("user_id") or "") == user_id:
                 recovered = str(b.get("thread_id") or "")
@@ -5287,6 +5350,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 session_key,
             )
             return True  # handled (silently dropped); do not fall through
+        if not self._bind_authorized_telegram_actor(event.source):
+            return True
 
         # --- Draining case (gateway restarting/stopping) ---
         if self._draining:
@@ -8996,6 +9061,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     # Record rate limit so subsequent messages are silently ignored
                     self.pairing_store._record_rate_limit(platform_name, source.user_id)
             return None
+
+        # Authorization above always runs against the raw platform identity.
+        # Only after it succeeds may trusted server config replace the
+        # session-facing identity with the canonical Nextcloud actor.
+        if not is_internal and not self._bind_authorized_telegram_actor(source):
+            return None
         
         # Intercept messages that are responses to a pending /update prompt.
         # The update process (detached) wrote .update_prompt.json; the watcher
@@ -12558,6 +12629,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     "chat_id": str(chat_id),
                     "chat_name": getattr(source, "chat_name", None),
                     "thread_id": getattr(source, "thread_id", None),
+                    "user_id": getattr(source, "user_id", None),
                 }
         except Exception:
             origin = None
@@ -12591,6 +12663,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     "chat_id": str(chat_id),
                     "chat_name": getattr(source, "chat_name", None),
                     "thread_id": getattr(source, "thread_id", None),
+                    "user_id": getattr(source, "user_id", None),
                 }
         except Exception:
             origin = None
@@ -13858,7 +13931,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         try:
             currently_enabled = await self._session_db.is_telegram_topic_mode_enabled(
                 chat_id=chat_id,
-                user_id=str(source.user_id or ""),
+                user_id=self._telegram_transport_user_id(source),
             )
         except Exception:
             currently_enabled = False
@@ -13958,7 +14031,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             await self._session_db.bind_telegram_topic(
                 chat_id=str(source.chat_id),
                 thread_id=str(source.thread_id),
-                user_id=str(source.user_id),
+                user_id=self._telegram_transport_user_id(source),
                 session_key=session_key,
                 session_id=session_id,
                 managed_mode="restored",

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode
 
 import httpx
 from fastapi import FastAPI, Request
@@ -48,6 +50,20 @@ DOWNSTREAM_HEADERS = {
     "etag",
     "last-modified",
 }
+
+NEXTCLOUD_USER_HEADER = "x-nextcloud-user-id"
+REQUEST_ID_HEADER = "x-request-id"
+_NEXTCLOUD_UID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$")
+_UNTRUSTED_ACTOR_FIELDS = frozenset(
+    {
+        "actor",
+        "actor_id",
+        "user_id",
+        "nextcloud_user_id",
+        "x-nextcloud-user-id",
+        "x-hermes-actor-id",
+    }
+)
 
 
 def _has_nextcloud_app_config() -> bool:
@@ -150,6 +166,18 @@ def _request_target(path: str, request: Request) -> str:
     return f"{target}?{query}" if query else target
 
 
+def _bridge_request_target(path: str, request: Request) -> str:
+    """Build a bridge target without forwarding client identity selectors."""
+    target = "/" + path.lstrip("/")
+    clean_query = [
+        (key, value)
+        for key, value in parse_qsl(request.url.query, keep_blank_values=True)
+        if key.lower() not in _UNTRUSTED_ACTOR_FIELDS
+    ]
+    query = urlencode(clean_query, doseq=True)
+    return f"{target}?{query}" if query else target
+
+
 def _strip_public_base_path(path: str) -> str:
     normalized = "/" + path.lstrip("/")
     if normalized == PUBLIC_BASE_PATH:
@@ -170,6 +198,39 @@ def _upstream_request_headers(request: Request) -> dict[str, str]:
         if value:
             headers[name] = value
     return headers
+
+
+def _verified_nextcloud_uid(request: Request) -> str:
+    """Return only the UID verified by AppAPIAuthMiddleware.
+
+    AppAPIAuthMiddleware authenticates ``AUTHORIZATION-APP-API`` and stores
+    the authenticated Nextcloud username in the ASGI scope.  Browser headers,
+    query parameters, and request bodies are deliberately not fallbacks.
+    """
+    uid = request.scope.get("username")
+    if not isinstance(uid, str) or not _NEXTCLOUD_UID_RE.fullmatch(uid):
+        return ""
+    return uid
+
+
+def _strip_untrusted_actor_fields(body: bytes, content_type: str) -> bytes:
+    """Remove top-level client identity selectors from JSON API payloads."""
+    if not body or "application/json" not in content_type.lower():
+        return body
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return body
+    if not isinstance(payload, dict):
+        return body
+    clean = {
+        key: value
+        for key, value in payload.items()
+        if str(key).lower() not in _UNTRUSTED_ACTOR_FIELDS
+    }
+    if len(clean) == len(payload):
+        return body
+    return json.dumps(clean, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def _downstream_response_headers(headers: httpx.Headers) -> dict[str, str]:
@@ -246,6 +307,16 @@ async def _runtime_headers(request: Request, client: httpx.AsyncClient) -> dict[
 
 
 async def _proxy_bridge_api(path: str, request: Request) -> Response:
+    uid = _verified_nextcloud_uid(request)
+    if not uid:
+        return JSONResponse(
+            {
+                "status": "nextcloud_actor_required",
+                "message": "A verified Nextcloud user is required.",
+            },
+            status_code=401,
+        )
+
     token = _bridge_internal_token()
     if not BRIDGE_URL or not token:
         return JSONResponse(
@@ -256,10 +327,16 @@ async def _proxy_bridge_api(path: str, request: Request) -> Response:
             status_code=503,
         )
 
-    target_path = _request_target(f"api/{path}", request)
-    body = await request.body()
+    target_path = _bridge_request_target(f"api/{path}", request)
+    body = _strip_untrusted_actor_fields(
+        await request.body(), request.headers.get("content-type", "")
+    )
     headers = _upstream_request_headers(request)
     headers["authorization"] = f"Bearer {token}"
+    headers[NEXTCLOUD_USER_HEADER] = uid
+    request_id = request.headers.get(REQUEST_ID_HEADER, "").strip()
+    if request_id:
+        headers[REQUEST_ID_HEADER] = request_id
 
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0), follow_redirects=False) as client:

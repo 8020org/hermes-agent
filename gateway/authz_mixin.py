@@ -314,7 +314,19 @@ class GatewayAuthorizationMixin:
         ):
             return True
 
-        user_id = source.user_id
+        # A trusted post-authorization binding may replace Telegram's raw
+        # numeric sender ID with a canonical application actor.  Retry and
+        # busy-queue re-entry must still authorize against Telegram's raw ID,
+        # never against the canonical actor.  platform_user_id is an internal,
+        # non-serialized field populated only after the first successful check.
+        _platform_user_id = getattr(source, "platform_user_id", None)
+        user_id = (
+            _platform_user_id
+            if source.platform == Platform.TELEGRAM
+            and isinstance(_platform_user_id, str)
+            and _platform_user_id
+            else source.user_id
+        )
 
         # Telegram (and similar) authorize entire group/forum/channel chats
         # by chat ID via TELEGRAM_GROUP_ALLOWED_CHATS / QQ_GROUP_ALLOWED_USERS.

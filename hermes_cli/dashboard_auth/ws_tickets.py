@@ -31,6 +31,7 @@ tests can patch ``time.time`` cleanly.
 
 from __future__ import annotations
 
+import re
 import secrets
 import threading
 import time
@@ -54,9 +55,21 @@ _internal_credential: Optional[str] = None
 INTERNAL_USER_ID = "server-internal"
 INTERNAL_PROVIDER = "server-internal"
 
+_CANONICAL_ACTOR_RE = re.compile(r"^nc:[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$")
+
 
 class TicketInvalid(Exception):
     """Ticket missing, expired, or already consumed."""
+
+
+def canonical_actor_id(value: object) -> str:
+    """Return a canonical Nextcloud actor or an empty string.
+
+    This validates an already-namespaced server assertion.  It never derives
+    an actor from browser input or an unnamespaced username.
+    """
+    actor_id = value if isinstance(value, str) else ""
+    return actor_id if _CANONICAL_ACTOR_RE.fullmatch(actor_id) else ""
 
 
 def mint_ticket(*, user_id: str, provider: str) -> str:

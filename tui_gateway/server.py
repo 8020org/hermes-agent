@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -128,6 +129,32 @@ from tui_gateway.render import make_stream_renderer, render_diff, render_message
 _sessions: dict[str, dict] = {}
 _methods: dict[str, callable] = {}
 _pending: dict[str, tuple[str, threading.Event]] = {}
+_request_actor: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "hermes_tui_request_actor", default=None
+)
+_CANONICAL_ACTOR_RE = re.compile(r"^nc:[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$")
+
+
+def current_request_actor() -> str:
+    """Actor asserted by the authenticated dashboard WS connection."""
+    actor_id = _request_actor.get()
+    if actor_id is not None:
+        return actor_id
+    inherited = os.getenv("HERMES_SESSION_USER_ID", "")
+    return inherited if _CANONICAL_ACTOR_RE.fullmatch(inherited) else ""
+
+
+def bind_request_actor(actor_id: str):
+    return _request_actor.set(actor_id or "")
+
+
+def reset_request_actor(token) -> None:
+    _request_actor.reset(token)
+
+
+def _actor_scope_required() -> bool:
+    strict = (os.getenv("HERMES_REQUIRE_TRUSTED_ACTOR", "") or "").strip().lower()
+    return bool(current_request_actor()) or strict in {"1", "true", "yes", "on"}
 _pending_prompt_payloads: dict[str, tuple[str, dict]] = {}
 _answers: dict[str, str] = {}
 _db = None
@@ -1478,7 +1505,11 @@ def _start_agent_build(sid: str, session: dict) -> None:
 
 def _sess_nowait(params, rid):
     s = _sessions.get(params.get("session_id") or "")
-    return (s, None) if s else (None, _err(rid, 4001, "session not found"))
+    if not s:
+        return (None, _err(rid, 4001, "session not found"))
+    if _actor_scope_required() and s.get("user_id") != current_request_actor():
+        return (None, _err(rid, 4001, "session not found"))
+    return (s, None)
 
 
 def _sess(params, rid):
@@ -1748,14 +1779,16 @@ def _ensure_session_db_row(session: dict) -> None:
     if parent_session_id:
         model_config["_branched_from"] = parent_session_id
     try:
-        db.create_session(
-            key,
-            source=_session_source(session),
-            model=row_model,
-            model_config=model_config or None,
-            parent_session_id=parent_session_id,
-            cwd=_session_cwd(session) if session.get("explicit_cwd") else None,
-        )
+        create_kwargs = {
+            "source": _session_source(session),
+            "model": row_model,
+            "model_config": model_config or None,
+            "parent_session_id": parent_session_id,
+            "cwd": _session_cwd(session) if session.get("explicit_cwd") else None,
+        }
+        if session.get("user_id"):
+            create_kwargs["user_id"] = session["user_id"]
+        db.create_session(key, **create_kwargs)
     except Exception:
         logger.debug("failed to persist desktop session row", exc_info=True)
     finally:
@@ -1982,6 +2015,7 @@ def _set_session_context(
     cwd: str | None = None,
     *,
     ui_session_id: str = "",
+    actor_id: str | None = None,
 ) -> list:
     try:
         from gateway.session_context import set_session_vars
@@ -1992,14 +2026,19 @@ def _set_session_context(
         # it instead of falling back to the gateway launch dir.
         resolved = cwd if cwd is not None else _cwd_for_session_key(session_key)
         source = _resolve_session_platform()
+        resolved_actor = actor_id or ""
+        actor_was_explicit = actor_id is not None
         with _sessions_lock:
             for sess in list(_sessions.values()):
                 if sess.get("session_key") == session_key:
                     source = _session_source(sess)
+                    if not actor_was_explicit:
+                        resolved_actor = str(sess.get("user_id") or "")
                     break
         return set_session_vars(
             session_key=session_key,
             source=source,
+            user_id=resolved_actor,
             cwd=resolved,
             ui_session_id=ui_session_id,
         )
@@ -5160,6 +5199,9 @@ def _inflight_snapshot(session: dict) -> dict | None:
 
 @method("session.create")
 def _(rid, params: dict) -> dict:
+    actor_id = current_request_actor()
+    if _actor_scope_required() and not actor_id:
+        return _err(rid, 4030, "trusted actor required")
     sid = uuid.uuid4().hex[:8]
     key = _new_session_key()
     cols = int(params.get("cols", 80))
@@ -5253,6 +5295,7 @@ def _(rid, params: dict) -> dict:
             "tool_progress_mode": _load_tool_progress_mode(),
             "tool_started_at": {},
             "transport": current_transport() or _stdio_transport,
+            "user_id": actor_id or None,
         }
         _register_session_cwd(_sessions[sid])
 
@@ -5329,6 +5372,10 @@ def _(rid, params: dict) -> dict:
             s
             for s in db.list_sessions_rich(source=None, limit=fetch_limit, order_by_last_active=True, compact_rows=True)
             if (s.get("source") or "").strip().lower() not in deny
+            and (
+                not _actor_scope_required()
+                or s.get("user_id") == current_request_actor()
+            )
         ][:limit]
         return _ok(
             rid,
@@ -5376,6 +5423,8 @@ def _(rid, params: dict) -> dict:
         # similar over-fetch strategy.
         rows = db.list_sessions_rich(source=None, limit=200, order_by_last_active=True, compact_rows=True)
         for row in rows:
+            if _actor_scope_required() and row.get("user_id") != current_request_actor():
+                continue
             src = (row.get("source") or "").strip().lower()
             if src in deny:
                 continue
@@ -5468,6 +5517,7 @@ def _deferred_session_record(
     lazy: bool = False,
     model_override=None,
     resume_runtime_overrides: dict | None = None,
+    user_id: str | None = None,
 ) -> dict:
     """A live-session record whose AIAgent is built later (lazy watch / cold
     resume) — _init_session's shape minus the agent."""
@@ -5505,6 +5555,7 @@ def _deferred_session_record(
         "tool_progress_mode": _load_tool_progress_mode(),
         "tool_started_at": {},
         "transport": current_transport() or _stdio_transport,
+        "user_id": user_id,
     }
 
 
@@ -5542,6 +5593,9 @@ def _schedule_agent_build(sid: str, delay: float = 0.05) -> None:
 
 @method("session.resume")
 def _(rid, params: dict) -> dict:
+    actor_id = current_request_actor()
+    if _actor_scope_required() and not actor_id:
+        return _err(rid, 4030, "trusted actor required")
     target = params.get("session_id", "")
     if not target:
         return _err(rid, 4006, "session_id required")
@@ -5586,6 +5640,9 @@ def _(rid, params: dict) -> dict:
         else:
             return _err(rid, 4007, "session not found")
 
+    if _actor_scope_required() and found.get("user_id") != actor_id:
+        return _err(rid, 4007, "session not found")
+
     # Follow the compression-continuation chain to the live tip so a resume on
     # a rotated-out parent id binds to the descendant that actually holds the
     # post-compression turns. Auto-compression ends the session and forks a
@@ -5605,6 +5662,8 @@ def _(rid, params: dict) -> dict:
         if tip and tip != target:
             target = tip
             found = db.get_session(target) or found
+            if _actor_scope_required() and found.get("user_id") != actor_id:
+                return _err(rid, 4007, "session not found")
 
     profile_resume_cwd = str(found.get("cwd") or "").strip() or _profile_configured_cwd(
         profile_home
@@ -5631,6 +5690,8 @@ def _(rid, params: dict) -> dict:
     with _session_resume_lock:
         live = _find_live_session_by_key(target)
         if live is not None:
+            if _actor_scope_required() and live[1].get("user_id") != actor_id:
+                return _err(rid, 4007, "session not found")
             return _ok(rid, _reuse_live_payload(*live))
 
     # Lazy/watch resume: register the live session WITHOUT building an agent.
@@ -5668,8 +5729,11 @@ def _(rid, params: dict) -> dict:
             close_on_disconnect=is_truthy_value(params.get("close_on_disconnect", False)),
             profile_home=profile_home,
             lazy=True,
+            user_id=actor_id or found.get("user_id"),
         )
         if (live := _claim_or_reuse_live(sid, target, record, lease)) is not None:
+            if _actor_scope_required() and live[1].get("user_id") != actor_id:
+                return _err(rid, 4007, "session not found")
             return _ok(rid, _reuse_live_payload(*live))
         # A delegated child mid-run emits no session events of its own — report
         # its liveness from the relay registry so the window shows a busy turn.
@@ -5746,8 +5810,11 @@ def _(rid, params: dict) -> dict:
             profile_home=profile_home,
             model_override=overrides.get("model_override"),
             resume_runtime_overrides=overrides or None,
+            user_id=actor_id or found.get("user_id"),
         )
         if (live := _claim_or_reuse_live(sid, target, record, lease)) is not None:
+            if _actor_scope_required() and live[1].get("user_id") != actor_id:
+                return _err(rid, 4007, "session not found")
             return _ok(rid, _reuse_live_payload(*live))
 
         _schedule_agent_build(sid)
@@ -5807,7 +5874,11 @@ def _(rid, params: dict) -> dict:
         ]
         history = sanitize_replay_history(raw_history)
         messages = _history_to_messages(display_history)
-        tokens = _set_session_context(target)
+        tokens = (
+            _set_session_context(target, actor_id=actor_id)
+            if actor_id
+            else _set_session_context(target)
+        )
         try:
             # Pass the profile's db so the agent persists turns to the right
             # state.db; home override is active here so config/skills/model
@@ -5847,6 +5918,8 @@ def _(rid, params: dict) -> dict:
             if lease is not None:
                 lease.release()
             other_sid, other_session = live
+            if _actor_scope_required() and other_session.get("user_id") != actor_id:
+                return _err(rid, 4007, "session not found")
             payload = _live_session_payload(
                 other_sid,
                 other_session,
@@ -5877,6 +5950,7 @@ def _(rid, params: dict) -> dict:
                 if init_home_token is not None:
                     reset_hermes_home_override(init_home_token)
             if sid in _sessions:
+                _sessions[sid]["user_id"] = actor_id or found.get("user_id")
                 if stored_runtime_overrides.get("model_override") is not None:
                     _sessions[sid]["model_override"] = stored_runtime_overrides[
                         "model_override"
@@ -6101,6 +6175,10 @@ def _(rid, params: dict) -> dict:
         _session_live_item(sid, session, current)
         for sid, session in snapshot
         if not session.get("_finalized")
+        and (
+            not _actor_scope_required()
+            or session.get("user_id") == current_request_actor()
+        )
     ]
     return _ok(rid, {"sessions": rows})
 
@@ -6146,6 +6224,14 @@ def _(rid, params: dict) -> dict:
     db = _get_db()
     if db is None:
         return _db_unavailable_error(rid, code=5036)
+    try:
+        stored = db.get_session(target)
+    except Exception:
+        stored = None
+    if _actor_scope_required() and (
+        not stored or stored.get("user_id") != current_request_actor()
+    ):
+        return _err(rid, 4007, "session not found")
     # Block deletion of any session currently bound to a live TUI session
     # in this process.  The picker hides the active session anyway, but a
     # racing caller could still target it.  Snapshot via ``list(...)``
@@ -8018,6 +8104,10 @@ def _(rid, params: dict) -> dict:
 @method("session.close")
 def _(rid, params: dict) -> dict:
     sid = params.get("session_id", "")
+    if _actor_scope_required():
+        _session, err = _sess_nowait({"session_id": sid}, rid)
+        if err:
+            return err
     # Serialize against the WS-orphan reaper (which also pops under
     # _session_resume_lock) so a disconnect-reap and an explicit close can't
     # both tear the same session down. _close_session_by_id is the single
@@ -8062,6 +8152,7 @@ def _(rid, params: dict) -> dict:
         db.create_session(
             new_key,
             source=source,
+            user_id=session.get("user_id"),
             model=_resolve_model(),
             # Stable _branched_from marker so list_sessions_rich() keeps the
             # branch visible in /resume and /sessions. The TUI branch leaves
@@ -8084,7 +8175,9 @@ def _(rid, params: dict) -> dict:
             lease.release()
         return _err(rid, 5008, f"branch failed: {e}")
     try:
-        tokens = _set_session_context(new_key)
+        tokens = _set_session_context(
+            new_key, actor_id=str(session.get("user_id") or "")
+        )
         try:
             agent = _make_agent(
                 new_sid,
@@ -8104,6 +8197,7 @@ def _(rid, params: dict) -> dict:
         )
         if new_sid in _sessions:
             _sessions[new_sid]["active_session_lease"] = lease
+            _sessions[new_sid]["user_id"] = session.get("user_id")
     except Exception as e:
         if lease is not None:
             lease.release()

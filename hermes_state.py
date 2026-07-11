@@ -3011,6 +3011,7 @@ class SessionDB:
         id_query: str = None,
         search_query: str = None,
         compact_rows: bool = False,
+        user_id: str = None,
     ) -> List[Dict[str, Any]]:
         """List sessions with preview (first user message) and last active timestamp.
 
@@ -3075,6 +3076,9 @@ class SessionDB:
         if source:
             where_clauses.append("s.source = ?")
             params.append(source)
+        if user_id is not None:
+            where_clauses.append("s.user_id = ?")
+            params.append(user_id)
         if exclude_sources:
             placeholders = ",".join("?" for _ in exclude_sources)
             where_clauses.append(f"s.source NOT IN ({placeholders})")
@@ -3269,6 +3273,13 @@ class SessionDB:
                     continue
                 tip_row = self._get_session_rich_row(tip_id, compact_rows=compact_rows)
                 if not tip_row:
+                    projected.append(s)
+                    continue
+                # Actor-scoped callers must never project fields from a
+                # continuation owned by another actor.  Correct compression
+                # paths preserve user_id, but this check keeps a malformed or
+                # legacy cross-owner lineage from leaking title/preview data.
+                if user_id is not None and tip_row.get("user_id") != user_id:
                     projected.append(s)
                     continue
                 # Preserve the root's started_at for stable sort order, but

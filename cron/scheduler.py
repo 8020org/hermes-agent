@@ -2692,11 +2692,11 @@ def run_job(
     from gateway.session_context import set_session_vars, clear_session_vars, _VAR_MAP
 
     # Cron execution is an internal scheduler context, not a live inbound
-    # gateway message. Do not seed HERMES_SESSION_* contextvars from the
-    # stored ``origin`` (which is delivery routing metadata, not a sender
-    # identity). Several tool consumers branch on these vars during job
-    # execution and would otherwise behave as if a real user from the
-    # origin chat was driving the agent:
+    # gateway message. Preserve only the trusted actor from stored origin;
+    # never restore its chat-routing fields into HERMES_SESSION_* ContextVars.
+    # Several tool consumers branch on these vars during job execution and
+    # would otherwise behave as if a real user from the origin chat was
+    # driving the agent:
     #   - tools/terminal_tool.py: background-process notification routing
     #     (notify_on_complete / watch_patterns) reads HERMES_SESSION_PLATFORM
     #     and HERMES_SESSION_CHAT_ID to populate watcher_platform / chat_id,
@@ -2712,10 +2712,18 @@ def run_job(
     # Cron output delivery itself reads job["origin"] directly via
     # _resolve_origin(job) and the HERMES_CRON_AUTO_DELIVER_* vars set
     # below, so clearing HERMES_SESSION_* here does not affect delivery.
+    _stored_origin = job.get("origin")
+    _cron_user_id = (
+        str(_stored_origin.get("user_id") or "").strip()
+        if isinstance(_stored_origin, dict)
+        else ""
+    )
     _ctx_tokens = set_session_vars(
         platform="",
         chat_id="",
         chat_name="",
+        thread_id="",
+        user_id=_cron_user_id,
     )
     _cron_delivery_vars = (
         "HERMES_CRON_AUTO_DELIVER_PLATFORM",
@@ -3072,6 +3080,7 @@ def run_job(
             load_soul_identity=True,
             skip_memory=True,  # Cron system prompts would corrupt user representations
             platform="cron",
+            user_id=_cron_user_id or None,
             session_id=_cron_session_id,
             session_db=_session_db,
         )

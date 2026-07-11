@@ -282,29 +282,31 @@ def _scan_cron_skill_assembled(assembled: str) -> tuple[str, str]:
     return cleaned, ""
 
 
-def _origin_from_env() -> Optional[Dict[str, str]]:
+def _origin_from_env() -> Optional[Dict[str, Any]]:
     from gateway.session_context import get_session_env
     origin_platform = get_session_env("HERMES_SESSION_PLATFORM")
     origin_chat_id = get_session_env("HERMES_SESSION_CHAT_ID")
-    if origin_platform and origin_chat_id:
+    origin_user_id = get_session_env("HERMES_SESSION_USER_ID") or None
+    if (origin_platform and origin_chat_id) or origin_user_id:
         thread_id = get_session_env("HERMES_SESSION_THREAD_ID") or None
         if thread_id:
             logger.debug(
                 "Cron origin captured thread_id=%s for %s:%s",
                 thread_id, origin_platform, origin_chat_id,
             )
-        return {
-            "platform": origin_platform,
-            "chat_id": origin_chat_id,
-            "chat_name": get_session_env("HERMES_SESSION_CHAT_NAME") or None,
-            "thread_id": thread_id,
-            # Captured so an opt-in delivery mirror (cron.mirror_delivery /
-            # attach_to_session) can resolve the exact participant's session in
-            # per-user-isolated group chats — parity with interactive
-            # send_message, which passes HERMES_SESSION_USER_ID to
-            # gateway.mirror.mirror_to_session. Harmless for DMs/shared sessions.
-            "user_id": get_session_env("HERMES_SESSION_USER_ID") or None,
-        }
+        origin: Dict[str, Any] = {}
+        if origin_platform and origin_chat_id:
+            origin.update({
+                "platform": origin_platform,
+                "chat_id": origin_chat_id,
+                "chat_name": get_session_env("HERMES_SESSION_CHAT_NAME") or None,
+                "thread_id": thread_id,
+            })
+        # Captured independently of delivery routing: actor-only local jobs
+        # still need a trusted identity for actor-scoped tools at fire time.
+        if origin_user_id:
+            origin["user_id"] = origin_user_id
+        return origin
     return None
 
 

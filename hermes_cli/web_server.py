@@ -14419,8 +14419,17 @@ def _ws_auth_mode() -> str:
     return "loopback"
 
 
-def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
-    """Validate WS-upgrade auth; return ``(reason, credential)``.
+def _trusted_actor_required() -> bool:
+    return (os.getenv("HERMES_REQUIRE_TRUSTED_ACTOR", "") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str, dict]:
+    """Validate WS-upgrade auth; return ``(reason, credential, identity)``.
 
     ``reason`` is None when the credential is accepted, else a short
     machine-parseable token explaining the rejection (``no_credential``,
@@ -14458,6 +14467,7 @@ def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
         from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
         from hermes_cli.dashboard_auth.ws_tickets import (
             TicketInvalid,
+            canonical_actor_id,
             consume_internal_credential,
             consume_ticket,
         )
@@ -14468,8 +14478,15 @@ def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
         internal = ws.query_params.get("internal", "")
         if internal:
             try:
-                consume_internal_credential(internal)
-                return None, "internal"
+                info = consume_internal_credential(internal)
+                asserted_actor = canonical_actor_id(ws.query_params.get("actor", ""))
+                if ws.query_params.get("actor", "") and not asserted_actor:
+                    return "actor_invalid", "internal", {}
+                if asserted_actor:
+                    info = {**info, "user_id": asserted_actor, "provider": "nextcloud-internal"}
+                if _trusted_actor_required() and not asserted_actor:
+                    return "actor_required", "internal", {}
+                return None, "internal", info
             except TicketInvalid as exc:
                 audit_log(
                     AuditEvent.WS_TICKET_REJECTED,
@@ -14477,15 +14494,18 @@ def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
                     ip=(ws.client.host if ws.client else ""),
                     path=ws.url.path,
                 )
-                return "internal_invalid", "internal"
+                return "internal_invalid", "internal", {}
 
         ticket = ws.query_params.get("ticket", "")
         if not ticket:
-            return "no_credential", "none"
+            return "no_credential", "none", {}
 
         try:
-            consume_ticket(ticket)
-            return None, "ticket"
+            info = consume_ticket(ticket)
+            actor_id = canonical_actor_id(info.get("user_id"))
+            if _trusted_actor_required() and not actor_id:
+                return "actor_required", "ticket", {}
+            return None, "ticket", info
         except TicketInvalid as exc:
             audit_log(
                 AuditEvent.WS_TICKET_REJECTED,
@@ -14493,19 +14513,30 @@ def _ws_auth_reason(ws: "WebSocket") -> tuple[Optional[str], str]:
                 ip=(ws.client.host if ws.client else ""),
                 path=ws.url.path,
             )
-            return "ticket_invalid", "ticket"
+            return "ticket_invalid", "ticket", {}
 
     token = ws.query_params.get("token", "")
     if not token:
-        return "no_credential", "none"
+        return "no_credential", "none", {}
     if hmac.compare_digest(token.encode(), _SESSION_TOKEN.encode()):
-        return None, "token"
-    return "token_mismatch", "token"
+        if _trusted_actor_required():
+            return "actor_required", "token", {}
+        return None, "token", {}
+    return "token_mismatch", "token", {}
 
 
 def _ws_auth_ok(ws: "WebSocket") -> bool:
     """True when the WS-upgrade credential is accepted. See _ws_auth_reason."""
     return _ws_auth_reason(ws)[0] is None
+
+
+def _ws_auth_result(ws: "WebSocket") -> tuple[Optional[str], str, dict]:
+    """Normalize the legacy two-tuple shape used by integrations/tests."""
+    result = _ws_auth_reason(ws)
+    if len(result) == 2:
+        reason, credential = result
+        return reason, credential, {}
+    return result
 
 # Per-channel subscriber registry used by /api/pub (PTY-side gateway → dashboard)
 # and /api/events (dashboard → browser sidebar).  Keyed by an opaque channel id
@@ -14520,6 +14551,7 @@ def _resolve_chat_argv(
     sidecar_url: Optional[str] = None,
     profile: Optional[str] = None,
     active_session_file: Optional[str] = None,
+    actor_id: str = "",
 ) -> tuple[list[str], Optional[str], Optional[dict]]:
     """Resolve the argv + cwd + env for the chat PTY.
 
@@ -14591,6 +14623,8 @@ def _resolve_chat_argv(
     # setdefault so an explicit operator value still wins.
     env.setdefault("COLORTERM", "truecolor")
     env["HERMES_TUI_DASHBOARD"] = "1"
+    if actor_id:
+        env["HERMES_SESSION_USER_ID"] = actor_id
 
     if profile_dir is not None:
         env["HERMES_HOME"] = str(profile_dir)
@@ -14600,7 +14634,17 @@ def _resolve_chat_argv(
             requested if profile_dir is not None else None
         )
         try:
+            if actor_id:
+                owned = _resume_session_owned_by_actor(_resume_db, resume, actor_id)
+                if not owned:
+                    raise HTTPException(status_code=403, detail="Session not found")
             latest_resume, _latest_path = _session_latest_descendant(resume, _resume_db)
+            if latest_resume and actor_id:
+                owned = _resume_session_owned_by_actor(
+                    _resume_db, latest_resume, actor_id
+                )
+                if not owned:
+                    raise HTTPException(status_code=403, detail="Session not found")
         finally:
             _resume_db.close()
         if latest_resume:
@@ -14618,10 +14662,20 @@ def _resolve_chat_argv(
     # attach URL, gatewayClient spawns its own `tui_gateway.entry`, which
     # inherits the profile HERMES_HOME set above.
     if profile_dir is None:
-        if gateway_ws_url := _build_gateway_ws_url():
+        if gateway_ws_url := _build_gateway_ws_url(actor_id=actor_id):
             env["HERMES_TUI_GATEWAY_URL"] = gateway_ws_url
 
     return list(argv), str(cwd) if cwd else None, env
+
+
+def _resume_session_owned_by_actor(db, session_id: str, actor_id: str) -> bool:
+    """Fail-closed ownership check used before a PTY receives resume state."""
+    try:
+        resolved = db.resolve_session_id(session_id)
+        row = db.get_session(resolved) if resolved else None
+    except Exception:
+        return False
+    return bool(row and row.get("user_id") == actor_id)
 
 
 # Hosts that mean "listen on every interface" — the server should bind to
@@ -14662,7 +14716,7 @@ def _resolve_client_ws_host() -> Optional[str]:
     return host
 
 
-def _build_gateway_ws_url() -> Optional[str]:
+def _build_gateway_ws_url(actor_id: str = "") -> Optional[str]:
     """ws:// URL the PTY child should attach to for JSON-RPC gateway traffic.
 
     Loopback / ``--insecure``: ``?token=<_SESSION_TOKEN>``.
@@ -14688,7 +14742,10 @@ def _build_gateway_ws_url() -> Optional[str]:
     if getattr(app.state, "auth_required", False):
         from hermes_cli.dashboard_auth.ws_tickets import internal_ws_credential
 
-        qs = urllib.parse.urlencode({"internal": internal_ws_credential()})
+        params = {"internal": internal_ws_credential()}
+        if actor_id:
+            params["actor"] = actor_id
+        qs = urllib.parse.urlencode(params)
     else:
         qs = urllib.parse.urlencode({"token": _SESSION_TOKEN})
 
@@ -14700,6 +14757,7 @@ async def _resolve_chat_argv_async(
     sidecar_url: Optional[str] = None,
     profile: Optional[str] = None,
     active_session_file: Optional[str] = None,
+    actor_id: str = "",
 ) -> tuple[list[str], Optional[str], Optional[dict]]:
     """Resolve chat argv without blocking the dashboard event loop.
 
@@ -14715,6 +14773,7 @@ async def _resolve_chat_argv_async(
         "resume": resume,
         "sidecar_url": sidecar_url,
         "profile": profile,
+        "actor_id": actor_id,
     }
     if active_session_file is not None:
         kwargs["active_session_file"] = active_session_file
@@ -14726,7 +14785,7 @@ async def _resolve_chat_argv_async(
         )
 
 
-def _build_sidecar_url(channel: str) -> Optional[str]:
+def _build_sidecar_url(channel: str, actor_id: str = "") -> Optional[str]:
     """ws:// URL the PTY child should publish events to, or None when unbound.
 
     Loopback / ``--insecure``: uses ``?token=<_SESSION_TOKEN>``.
@@ -14753,9 +14812,10 @@ def _build_sidecar_url(channel: str) -> Optional[str]:
         # _ws_auth_ok and the child can reconnect.
         from hermes_cli.dashboard_auth.ws_tickets import internal_ws_credential
 
-        qs = urllib.parse.urlencode(
-            {"internal": internal_ws_credential(), "channel": channel}
-        )
+        params = {"internal": internal_ws_credential(), "channel": channel}
+        if actor_id:
+            params["actor"] = actor_id
+        qs = urllib.parse.urlencode(params)
     else:
         qs = urllib.parse.urlencode({"token": _SESSION_TOKEN, "channel": channel})
 
@@ -15057,7 +15117,7 @@ async def console_ws(ws: WebSocket) -> None:
         await ws.close(code=4404, reason="embedded chat disabled")
         return
 
-    auth_reason, cred = _ws_auth_reason(ws)
+    auth_reason, cred, _identity = _ws_auth_result(ws)
     mode = _ws_auth_mode()
     if auth_reason is not None:
         _log.warning(
@@ -15419,7 +15479,7 @@ async def pty_ws(ws: WebSocket) -> None:
     #     browser banner agree on the cause:
     #       4401 bad credential   4403 host/origin mismatch
     #       4408 peer not allowed  4404 chat disabled
-    auth_reason, cred = _ws_auth_reason(ws)
+    auth_reason, cred, identity = _ws_auth_result(ws)
     mode = _ws_auth_mode()
     if auth_reason is not None:
         _log.warning(
@@ -15428,6 +15488,10 @@ async def pty_ws(ws: WebSocket) -> None:
         )
         await ws.close(code=4401, reason=_ws_close_reason(f"auth: {auth_reason}"))
         return
+
+    from hermes_cli.dashboard_auth.ws_tickets import canonical_actor_id
+
+    actor_id = canonical_actor_id(identity.get("user_id"))
 
     host_origin_reason = _ws_host_origin_reason(ws)
     if host_origin_reason is not None:
@@ -15460,7 +15524,7 @@ async def pty_ws(ws: WebSocket) -> None:
     resume = ws.query_params.get("resume") or None
     profile = ws.query_params.get("profile") or None
     channel = _channel_or_close_code(ws)
-    sidecar_url = _build_sidecar_url(channel) if channel else None
+    sidecar_url = _build_sidecar_url(channel, actor_id=actor_id) if channel else None
     force_fresh = (ws.query_params.get("fresh") or "").strip().lower() in {
         "1",
         "true",
@@ -15481,6 +15545,7 @@ async def pty_ws(ws: WebSocket) -> None:
         "resume": resume,
         "sidecar_url": sidecar_url,
         "profile": profile,
+        "actor_id": actor_id,
     }
     if active_session_file is not None:
         resolve_kwargs["active_session_file"] = str(active_session_file)
@@ -15490,7 +15555,7 @@ async def pty_ws(ws: WebSocket) -> None:
     except HTTPException as exc:
         # Unknown/invalid profile from _resolve_profile_dir.
         await ws.send_text(f"\r\n\x1b[31mChat unavailable: {exc.detail}\x1b[0m\r\n")
-        await ws.close(code=1011)
+        await ws.close(code=4403 if exc.status_code == 403 else 1011)
         return
     except SystemExit as exc:
         # _make_tui_argv calls sys.exit(1) when node/npm is missing.
@@ -15532,6 +15597,17 @@ async def pty_ws(ws: WebSocket) -> None:
         await ws.send_text(f"\r\n\x1b[31mChat unavailable: {exc}\x1b[0m\r\n")
         await ws.close(code=1011)
         return
+
+    bound_actor = str(getattr(session, "_hermes_actor_id", "") or "")
+    if actor_id:
+        if not _created and not bound_actor:
+            await ws.close(code=4403, reason="PTY has no trusted actor owner")
+            return
+        if bound_actor and bound_actor != actor_id:
+            await ws.close(code=4403, reason="PTY belongs to another actor")
+            return
+        if _created:
+            setattr(session, "_hermes_actor_id", actor_id)
 
     await session.attach(ws)
 
@@ -15590,7 +15666,8 @@ async def gateway_ws(ws: WebSocket) -> None:
         await ws.close(code=4403)
         return
 
-    if not _ws_auth_ok(ws):
+    auth_reason, _cred, identity = _ws_auth_result(ws)
+    if auth_reason is not None:
         await ws.close(code=4401)
         return
 
@@ -15600,7 +15677,9 @@ async def gateway_ws(ws: WebSocket) -> None:
 
     from tui_gateway.ws import handle_ws
 
-    await handle_ws(ws)
+    from hermes_cli.dashboard_auth.ws_tickets import canonical_actor_id
+
+    await handle_ws(ws, actor_id=canonical_actor_id(identity.get("user_id")))
 
 
 # ---------------------------------------------------------------------------
@@ -15621,7 +15700,8 @@ async def pub_ws(ws: WebSocket) -> None:
         await ws.close(code=4403)
         return
 
-    if not _ws_auth_ok(ws):
+    auth_reason, _cred, _identity = _ws_auth_result(ws)
+    if auth_reason is not None:
         await ws.close(code=4401)
         return
 
@@ -15649,7 +15729,8 @@ async def events_ws(ws: WebSocket) -> None:
         await ws.close(code=4403)
         return
 
-    if not _ws_auth_ok(ws):
+    auth_reason, _cred, _identity = _ws_auth_result(ws)
+    if auth_reason is not None:
         await ws.close(code=4401)
         return
 

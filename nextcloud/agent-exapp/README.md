@@ -1,8 +1,7 @@
 # Agent ExApp Backend
 
-This directory is the first Nextcloud External App scaffold for the Agent fork.
-It is intentionally concrete enough to build and register, but it does not yet
-move the full runtime or web UI behind AppAPI.
+This directory contains the Nextcloud External App entry point for the Agent
+fork and its private runtime bridge.
 
 The transitional PHP wrapper in `../agent` still owns the browser-visible
 `/apps/agent` route. This package uses the internal app id `agent_backend` so
@@ -23,8 +22,14 @@ Current endpoints:
 
 - `GET /heartbeat` for AppAPI/deploy-daemon liveness.
 - `GET /health` for operator checks through the authenticated route.
-- `GET|POST|PUT|PATCH|DELETE /api/{path}` as an explicit `501` placeholder for
-  future runtime bridge and Nextcloud context APIs.
+- `GET|POST|PUT|PATCH|DELETE /api/{path}` proxies authenticated API requests to
+  the private Agent bridge.
+
+For API requests, `AppAPIAuthMiddleware` verifies the AppAPI signature and
+stores the authenticated Nextcloud UID in the ASGI request scope. The ExApp
+uses only that scope value, never a browser header, query parameter, or JSON
+field, and passes the raw UID to the authenticated bridge. The bridge owns
+canonical `nc:<uid>` conversion.
 
 ## Build
 

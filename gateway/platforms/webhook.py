@@ -210,6 +210,12 @@ class WebhookAdapter(BasePlatformAdapter):
                         f"real target (telegram, discord, slack, github_comment, etc.)."
                     )
 
+            # Only administrator-managed static routes may select a canonical
+            # application actor.  Dynamic subscriptions are agent-created and
+            # must never gain actor-selection authority.
+            if name in self._static_routes:
+                self._static_route_user_id(name, route)
+
         # client_max_size makes aiohttp enforce the cap on every read path,
         # including Transfer-Encoding: chunked bodies that carry no
         # Content-Length and would otherwise bypass the header check below.
@@ -250,6 +256,25 @@ class WebhookAdapter(BasePlatformAdapter):
             route_names,
         )
         return True
+
+    def _static_route_user_id(self, route_name: str, route: dict) -> Optional[str]:
+        """Return a validated actor for a static route, if configured."""
+        if route_name not in self._static_routes:
+            return None
+        value = route.get("user_id")
+        if value is None:
+            return None
+        actor = str(value).strip()
+        if (
+            not actor.startswith("nc:")
+            or not actor[3:]
+            or any(ch.isspace() or ord(ch) < 32 for ch in actor)
+        ):
+            raise ValueError(
+                f"[webhook] Static route '{route_name}' has invalid user_id; "
+                "expected canonical nc:<uid>"
+            )
+        return actor
 
     async def disconnect(self) -> None:
         if self._runner:
@@ -759,7 +784,10 @@ class WebhookAdapter(BasePlatformAdapter):
             chat_id=session_chat_id,
             chat_name=f"webhook/{route_name}",
             chat_type="webhook",
-            user_id=f"webhook:{route_name}",
+            user_id=(
+                self._static_route_user_id(route_name, route_config)
+                or f"webhook:{route_name}"
+            ),
             user_name=route_name,
         )
         if profile and isinstance(profile, str):

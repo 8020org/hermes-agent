@@ -142,6 +142,50 @@ class TestGitHubPRWebhook:
         assert "github-pr" in event.source.chat_id
         assert event.message_id == "gh-delivery-001"
 
+    @pytest.mark.asyncio
+    async def test_static_route_canonical_owner_is_used_for_agent_source(self):
+        routes = {
+            "nextcloud": {
+                "secret": _INSECURE_NO_AUTH,
+                "events": ["files"],
+                "prompt": "Process source {source_id}",
+                "user_id": "nc:georg",
+            }
+        }
+        adapter = _make_adapter(routes)
+        captured_events = []
+
+        async def _capture(event):
+            captured_events.append(event)
+
+        adapter.handle_message = _capture
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.post(
+                "/webhooks/nextcloud",
+                json={"source_id": "file-7", "event_type": "files"},
+                headers={
+                    "X-Request-ID": "nc-file-7-etag-1",
+                },
+            )
+            assert response.status == 202
+        await asyncio.sleep(0.05)
+
+        assert captured_events[0].source.user_id == "nc:georg"
+
+    def test_dynamic_route_cannot_select_actor(self):
+        adapter = _make_adapter({})
+        assert adapter._static_route_user_id(
+            "agent-created", {"user_id": "nc:admin"}
+        ) is None
+
+    def test_static_route_rejects_malformed_canonical_owner(self):
+        adapter = _make_adapter({"nextcloud": {"user_id": "georg"}})
+        with pytest.raises(ValueError, match="canonical nc:<uid>"):
+            adapter._static_route_user_id(
+                "nextcloud", adapter._static_routes["nextcloud"]
+            )
+
 
 # ===================================================================
 # Test 2: Skills injected into prompt

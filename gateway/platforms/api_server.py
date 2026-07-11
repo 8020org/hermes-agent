@@ -762,6 +762,7 @@ def _make_request_fingerprint(body: Dict[str, Any], keys: List[str]) -> str:
 def _derive_chat_session_id(
     system_prompt: Optional[str],
     first_user_message: str,
+    user_id: Optional[str] = None,
 ) -> str:
     """Derive a stable session ID from the conversation's first user message.
 
@@ -772,7 +773,11 @@ def _derive_chat_session_id(
     the same Hermes session (and therefore the same Docker container sandbox
     directory) across turns.
     """
-    seed = f"{system_prompt or ''}\n{first_user_message}"
+    # In trusted-actor mode, identical first turns from different users must
+    # not collide into one durable session row.  The default None preserves
+    # the historical deterministic IDs for generic API clients.
+    actor_scope = f"{user_id}\n" if user_id is not None else ""
+    seed = f"{actor_scope}{system_prompt or ''}\n{first_user_message}"
     digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
     return f"api-{digest}"
 
@@ -851,6 +856,13 @@ class APIServerAdapter(BasePlatformAdapter):
             raw_port = os.getenv("API_SERVER_PORT", str(DEFAULT_PORT))
         self._port: int = _coerce_port(raw_port, DEFAULT_PORT)
         self._api_key: str = extra.get("key", os.getenv("API_SERVER_KEY", ""))
+        # Optional trusted reverse-proxy identity boundary.  Leaving this
+        # unset preserves the generic single-credential API behavior exactly.
+        # When configured, session-resource requests must carry this header
+        # alongside the bearer key and are scoped to its exact actor value.
+        self._trusted_actor_header: str = str(
+            extra.get("trusted_actor_header") or ""
+        ).strip()
         self._cors_origins: tuple[str, ...] = self._parse_cors_origins(
             extra.get("cors_origins", os.getenv("API_SERVER_CORS_ORIGINS", "")),
         )
@@ -1137,6 +1149,39 @@ class APIServerAdapter(BasePlatformAdapter):
 
         return raw, None
 
+    def _trusted_actor_for_request(
+        self, request: "web.Request"
+    ) -> tuple[Optional[str], Optional["web.Response"]]:
+        """Return the server-asserted actor for an API request.
+
+        Actor mode is deliberately opt-in through
+        ``platforms.api_server.trusted_actor_header``.  The header is trusted
+        only because callers must also pass the shared API bearer credential;
+        the reverse proxy is responsible for overwriting it with a verified,
+        canonical identity rather than forwarding a browser-supplied value.
+        """
+        if not self._trusted_actor_header:
+            return None, None
+
+        raw = request.headers.get(self._trusted_actor_header, "").strip()
+        if not raw:
+            return None, web.json_response(
+                _openai_error(
+                    "Trusted actor identity is required",
+                    code="trusted_actor_required",
+                ),
+                status=403,
+            )
+        if re.search(r'[\r\n\x00]', raw) or len(raw) > self._MAX_SESSION_HEADER_LEN:
+            return None, web.json_response(
+                _openai_error(
+                    "Invalid trusted actor identity",
+                    code="invalid_trusted_actor",
+                ),
+                status=400,
+            )
+        return raw, None
+
     # ------------------------------------------------------------------
     # Session DB helper
     # ------------------------------------------------------------------
@@ -1235,6 +1280,7 @@ class APIServerAdapter(BasePlatformAdapter):
         self,
         ephemeral_system_prompt: Optional[str] = None,
         session_id: Optional[str] = None,
+        user_id: Optional[str] = None,
         stream_delta_callback=None,
         tool_progress_callback=None,
         tool_start_callback=None,
@@ -1352,6 +1398,7 @@ class APIServerAdapter(BasePlatformAdapter):
             enabled_toolsets=enabled_toolsets,
             session_id=session_id,
             platform="api_server",
+            user_id=user_id,
             stream_delta_callback=stream_delta_callback,
             tool_progress_callback=tool_progress_callback,
             tool_start_callback=tool_start_callback,
@@ -1671,13 +1718,34 @@ class APIServerAdapter(BasePlatformAdapter):
             return {}, web.json_response(_openai_error("Request body must be a JSON object"), status=400)
         return body, None
 
-    def _get_existing_session_or_404(self, session_id: str) -> tuple[Optional[Dict[str, Any]], Optional["web.Response"]]:
+    def _get_existing_session_or_404(
+        self,
+        session_id: str,
+        *,
+        user_id: Optional[str] = None,
+        resolve_resume: bool = False,
+    ) -> tuple[Optional[Dict[str, Any]], Optional["web.Response"]]:
         db = self._ensure_session_db()
         if db is None:
             return None, web.json_response(_openai_error("Session database unavailable", code="session_db_unavailable"), status=503)
         session = db.get_session(session_id)
-        if not session:
+        if not session or (user_id is not None and session.get("user_id") != user_id):
             return None, web.json_response(_openai_error(f"Session not found: {session_id}", code="session_not_found"), status=404)
+        if resolve_resume:
+            resolved_id = db.resolve_resume_session_id(session_id)
+            if resolved_id != session_id:
+                resolved = db.get_session(resolved_id)
+                if not resolved or (
+                    user_id is not None and resolved.get("user_id") != user_id
+                ):
+                    return None, web.json_response(
+                        _openai_error(
+                            f"Session not found: {session_id}",
+                            code="session_not_found",
+                        ),
+                        status=404,
+                    )
+                session = resolved
         return session, None
 
     def _conversation_history_for_session(self, session_id: str) -> List[Dict[str, Any]]:
@@ -1695,6 +1763,9 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        actor, actor_err = self._trusted_actor_for_request(request)
+        if actor_err:
+            return actor_err
 
         db = self._ensure_session_db()
         if db is None:
@@ -1706,6 +1777,7 @@ class APIServerAdapter(BasePlatformAdapter):
         include_children = _coerce_request_bool(request.query.get("include_children"), default=False)
         sessions = db.list_sessions_rich(
             source=source,
+            user_id=actor,
             limit=limit,
             offset=offset,
             include_children=include_children,
@@ -1724,6 +1796,9 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        actor, actor_err = self._trusted_actor_for_request(request)
+        if actor_err:
+            return actor_err
         body, err = await self._read_json_body(request)
         if err:
             return err
@@ -1746,7 +1821,13 @@ class APIServerAdapter(BasePlatformAdapter):
         system_prompt = body.get("system_prompt")
         if system_prompt is not None and not isinstance(system_prompt, str):
             return web.json_response(_openai_error("system_prompt must be a string", code="invalid_system_prompt"), status=400)
-        db.create_session(session_id, "api_server", model=str(model) if model else None, system_prompt=system_prompt)
+        db.create_session(
+            session_id,
+            "api_server",
+            model=str(model) if model else None,
+            system_prompt=system_prompt,
+            user_id=actor,
+        )
         title = body.get("title")
         if title is not None:
             try:
@@ -1762,7 +1843,12 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-        session, err = self._get_existing_session_or_404(request.match_info["session_id"])
+        actor, actor_err = self._trusted_actor_for_request(request)
+        if actor_err:
+            return actor_err
+        session, err = self._get_existing_session_or_404(
+            request.match_info["session_id"], user_id=actor
+        )
         if err:
             return err
         return web.json_response({"object": "hermes.session", "session": self._session_response(session)})
@@ -1772,8 +1858,11 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        actor, actor_err = self._trusted_actor_for_request(request)
+        if actor_err:
+            return actor_err
         session_id = request.match_info["session_id"]
-        session, err = self._get_existing_session_or_404(session_id)
+        session, err = self._get_existing_session_or_404(session_id, user_id=actor)
         if err:
             return err
         body, err = await self._read_json_body(request)
@@ -1800,8 +1889,11 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        actor, actor_err = self._trusted_actor_for_request(request)
+        if actor_err:
+            return actor_err
         session_id = request.match_info["session_id"]
-        session, err = self._get_existing_session_or_404(session_id)
+        session, err = self._get_existing_session_or_404(session_id, user_id=actor)
         if err:
             return err
         db = self._ensure_session_db()
@@ -1813,16 +1905,21 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-        session_id = request.match_info["session_id"]
-        _, err = self._get_existing_session_or_404(session_id)
+        actor, actor_err = self._trusted_actor_for_request(request)
+        if actor_err:
+            return actor_err
+        requested_id = request.match_info["session_id"]
+        session, err = self._get_existing_session_or_404(
+            requested_id, user_id=actor, resolve_resume=True
+        )
         if err:
             return err
+        session_id = session["id"]
         db = self._ensure_session_db()
-        resolved_id = db.resolve_resume_session_id(session_id)
-        messages = db.get_messages(resolved_id)
+        messages = db.get_messages(session_id)
         return web.json_response({
             "object": "list",
-            "session_id": resolved_id,
+            "session_id": session_id,
             "data": [self._message_response(m) for m in messages],
         })
 
@@ -1831,10 +1928,16 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
-        source_id = request.match_info["session_id"]
-        source, err = self._get_existing_session_or_404(source_id)
+        actor, actor_err = self._trusted_actor_for_request(request)
+        if actor_err:
+            return actor_err
+        requested_id = request.match_info["session_id"]
+        source, err = self._get_existing_session_or_404(
+            requested_id, user_id=actor, resolve_resume=True
+        )
         if err:
             return err
+        source_id = source["id"]
         body, err = await self._read_json_body(request)
         if err:
             return err
@@ -1855,6 +1958,7 @@ class APIServerAdapter(BasePlatformAdapter):
             "api_server",
             model=source.get("model"),
             system_prompt=source.get("system_prompt"),
+            user_id=source.get("user_id"),
             parent_session_id=source_id,
         )
         messages = db.get_messages(source_id)
@@ -1878,13 +1982,20 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        actor, actor_err = self._trusted_actor_for_request(request)
+        if actor_err:
+            return actor_err
         gateway_session_key, key_err = self._parse_session_key_header(request)
         if key_err is not None:
             return key_err
-        session_id = request.match_info["session_id"]
-        _, err = self._get_existing_session_or_404(session_id)
+        requested_id = request.match_info["session_id"]
+        session, err = self._get_existing_session_or_404(
+            requested_id, user_id=actor, resolve_resume=True
+        )
         if err:
             return err
+        session_id = session["id"]
+        session_actor = session.get("user_id")
         body, err = await self._read_json_body(request)
         if err:
             return err
@@ -1901,6 +2012,7 @@ class APIServerAdapter(BasePlatformAdapter):
             ephemeral_system_prompt=system_prompt,
             session_id=session_id,
             gateway_session_key=gateway_session_key,
+            user_id=session_actor,
         )
         effective_session_id = result.get("session_id") if isinstance(result, dict) else session_id
         final_response = _resolve_media_to_data_urls(result.get("final_response", "") if isinstance(result, dict) else "")
@@ -1922,13 +2034,20 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        actor, actor_err = self._trusted_actor_for_request(request)
+        if actor_err:
+            return actor_err
         gateway_session_key, key_err = self._parse_session_key_header(request)
         if key_err is not None:
             return key_err
-        session_id = request.match_info["session_id"]
-        _, err = self._get_existing_session_or_404(session_id)
+        requested_id = request.match_info["session_id"]
+        session, err = self._get_existing_session_or_404(
+            requested_id, user_id=actor, resolve_resume=True
+        )
         if err:
             return err
+        session_id = session["id"]
+        session_actor = session.get("user_id")
         body, err = await self._read_json_body(request)
         if err:
             return err
@@ -1992,6 +2111,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress,
                     gateway_session_key=gateway_session_key,
+                    user_id=session_actor,
                 )
                 final_response = _resolve_media_to_data_urls(result.get("final_response", "") if isinstance(result, dict) else "")
                 effective_session_id = result.get("session_id", session_id) if isinstance(result, dict) else session_id
@@ -2063,6 +2183,9 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        actor, actor_err = self._trusted_actor_for_request(request)
+        if actor_err:
+            return actor_err
 
         # Bound total in-flight agent runs (configurable; #7483).
         limited = self._concurrency_limited_response()
@@ -2167,6 +2290,15 @@ class APIServerAdapter(BasePlatformAdapter):
                     status=400,
                 )
             session_id = provided_session_id
+            if actor is not None:
+                session, session_err = self._get_existing_session_or_404(
+                    provided_session_id,
+                    user_id=actor,
+                    resolve_resume=True,
+                )
+                if session_err:
+                    return session_err
+                session_id = session["id"]
             try:
                 db = self._ensure_session_db()
                 if db is not None:
@@ -2184,7 +2316,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 if cm.get("role") == "user":
                     first_user = cm.get("content", "")
                     break
-            session_id = _derive_chat_session_id(system_prompt, first_user)
+            session_id = _derive_chat_session_id(system_prompt, first_user, actor)
             # history already set from request body above
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:29]}"
@@ -2279,6 +2411,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent_ref=agent_ref,
                 gateway_session_key=gateway_session_key,
                 route=route,
+                user_id=actor,
             ))
             # Ensure SSE drain loops can terminate without relying on polling
             # agent_task.done(), which can race with queue timeout checks.
@@ -2299,6 +2432,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 session_id=session_id,
                 gateway_session_key=gateway_session_key,
                 route=route,
+                user_id=actor,
             )
 
         idempotency_key = request.headers.get("Idempotency-Key")
@@ -3992,6 +4126,7 @@ class APIServerAdapter(BasePlatformAdapter):
         chat_id: str = "",
         session_key: str = "",
         session_id: str = "",
+        user_id: str = "",
     ) -> list:
         """Bind session contextvars for an API-server agent run.
 
@@ -4013,6 +4148,7 @@ class APIServerAdapter(BasePlatformAdapter):
         return set_session_vars(
             platform="api_server",
             chat_id=chat_id,
+            user_id=user_id,
             session_key=session_key,
             session_id=session_id,
             async_delivery=False,
@@ -4024,6 +4160,7 @@ class APIServerAdapter(BasePlatformAdapter):
         conversation_history: List[Dict[str, str]],
         ephemeral_system_prompt: Optional[str] = None,
         session_id: Optional[str] = None,
+        user_id: Optional[str] = None,
         stream_delta_callback=None,
         tool_progress_callback=None,
         tool_start_callback=None,
@@ -4056,11 +4193,13 @@ class APIServerAdapter(BasePlatformAdapter):
                 chat_id=session_id or "",
                 session_key=gateway_session_key or session_id or "",
                 session_id=session_id or "",
+                user_id=user_id or "",
             )
             try:
                 agent = self._create_agent(
                     ephemeral_system_prompt=ephemeral_system_prompt,
                     session_id=session_id,
+                    user_id=user_id,
                     stream_delta_callback=stream_delta_callback,
                     tool_progress_callback=tool_progress_callback,
                     tool_start_callback=tool_start_callback,

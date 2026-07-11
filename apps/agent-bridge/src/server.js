@@ -12,6 +12,21 @@ const RUNTIME_URL = stripTrailingSlash(
   process.env.HERMES_DASHBOARD_URL || "http://127.0.0.1:9119",
 );
 const RUNTIME_AUTH_MODE = (process.env.HERMES_DASHBOARD_AUTH_MODE || "basic").toLowerCase();
+const NEXTCLOUD_USER_HEADER = "x-nextcloud-user-id";
+const TRUSTED_ACTOR_HEADER = (
+  process.env.HERMES_TRUSTED_ACTOR_HEADER || "x-hermes-actor-id"
+).toLowerCase();
+const NEXTCLOUD_UID_RE = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$/;
+const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const UNTRUSTED_ACTOR_FIELDS = new Set([
+  "actor",
+  "actor_id",
+  "user_id",
+  "nextcloud_user_id",
+  "x-nextcloud-user-id",
+  "x-hermes-actor-id",
+  TRUSTED_ACTOR_HEADER,
+]);
 const ALLOWED_WS_PATHS = new Set([
   "/api/pty",
   "/api/ws",
@@ -23,6 +38,13 @@ const ALLOWED_WS_PATHS = new Set([
 const tickets = new Map();
 let runtimeCookie = "";
 let runtimeCookieExpiresAt = 0;
+
+if (
+  !HEADER_NAME_RE.test(TRUSTED_ACTOR_HEADER)
+  || !TRUSTED_ACTOR_HEADER.startsWith("x-")
+) {
+  throw new Error("HERMES_TRUSTED_ACTOR_HEADER is not a valid HTTP header name");
+}
 
 function stripTrailingSlash(value) {
   return String(value || "").replace(/\/+$/, "");
@@ -76,6 +98,42 @@ function bearerToken(req) {
 function isInternalRequest(req) {
   const expected = internalToken();
   return expected !== "" && safeEqual(bearerToken(req), expected);
+}
+
+function canonicalActor(value) {
+  if (Array.isArray(value)) return "";
+  const uid = typeof value === "string" ? value : "";
+  return NEXTCLOUD_UID_RE.test(uid) ? `nc:${uid}` : "";
+}
+
+function stripUntrustedActorFields(body, contentType = "") {
+  if (!body || !String(contentType).toLowerCase().includes("application/json")) {
+    return body;
+  }
+  let payload;
+  try {
+    payload = JSON.parse(body.toString("utf8"));
+  } catch {
+    return body;
+  }
+  if (!payload || Array.isArray(payload) || typeof payload !== "object") return body;
+  let changed = false;
+  for (const key of Object.keys(payload)) {
+    if (UNTRUSTED_ACTOR_FIELDS.has(key.toLowerCase())) {
+      delete payload[key];
+      changed = true;
+    }
+  }
+  return changed ? Buffer.from(JSON.stringify(payload)) : body;
+}
+
+function stripUntrustedActorQuery(url) {
+  for (const key of [...url.searchParams.keys()]) {
+    if (UNTRUSTED_ACTOR_FIELDS.has(key.toLowerCase())) {
+      url.searchParams.delete(key);
+    }
+  }
+  return url;
 }
 
 function sendJson(res, status, body) {
@@ -217,7 +275,7 @@ async function runtimeFetch(pathWithQuery, init = {}, retry = true) {
   return response;
 }
 
-async function upstreamWsUrl(reqUrl) {
+async function upstreamWsUrl(reqUrl, actorId) {
   const incoming = new URL(reqUrl, "http://agent-bridge.local");
   const path = normalizeIncomingPath(incoming.pathname);
   if (!ALLOWED_WS_PATHS.has(path)) return null;
@@ -227,8 +285,9 @@ async function upstreamWsUrl(reqUrl) {
   base.pathname = path;
   base.search = incoming.search;
   base.searchParams.delete("ticket");
+  stripUntrustedActorQuery(base);
   if (RUNTIME_AUTH_MODE === "basic") {
-    const ticket = await mintRuntimeWsTicket();
+    const ticket = await mintRuntimeWsTicket(actorId);
     base.searchParams.set("ticket", ticket);
   } else {
     base.searchParams.set("token", runtimeToken());
@@ -236,11 +295,12 @@ async function upstreamWsUrl(reqUrl) {
   return base;
 }
 
-async function mintRuntimeWsTicket() {
+async function mintRuntimeWsTicket(actorId) {
   const response = await runtimeFetch("/api/auth/ws-ticket", {
     method: "POST",
     headers: {
       accept: "application/json",
+      [TRUSTED_ACTOR_HEADER]: actorId,
     },
   });
   if (!response.ok) {
@@ -259,16 +319,30 @@ async function proxyRuntimeRest(req, res, path) {
     return;
   }
 
+  const actorId = canonicalActor(req.headers[NEXTCLOUD_USER_HEADER]);
+  if (!actorId) {
+    sendJson(res, 403, { error: "verified_nextcloud_actor_required" });
+    return;
+  }
+
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
-  const body = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+  const rawBody = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+  const body = stripUntrustedActorFields(rawBody, req.headers["content-type"] || "");
 
   const incoming = new URL(req.url || "/", "http://agent-bridge.local");
+  stripUntrustedActorQuery(incoming);
   const targetPath = `${path}${incoming.search}`;
   const headers = {};
   for (const name of ["accept", "content-type"]) {
     const value = req.headers[name];
     if (value) headers[name] = Array.isArray(value) ? value.join(", ") : value;
+  }
+  headers[TRUSTED_ACTOR_HEADER] = actorId;
+  if (req.headers["x-request-id"]) {
+    headers["x-request-id"] = Array.isArray(req.headers["x-request-id"])
+      ? req.headers["x-request-id"][0]
+      : req.headers["x-request-id"];
   }
 
   let response;
@@ -322,6 +396,14 @@ const server = createServer((req, res) => {
       return;
     }
 
+    const actorId = canonicalActor(req.headers[NEXTCLOUD_USER_HEADER]);
+    if (!actorId) {
+      sendJson(res, 403, {
+        error: "verified_nextcloud_actor_required",
+      });
+      return;
+    }
+
     if (RUNTIME_AUTH_MODE !== "basic" && runtimeToken() === "") {
       sendJson(res, 503, {
         error: "runtime_token_not_configured",
@@ -330,7 +412,7 @@ const server = createServer((req, res) => {
     }
 
     const ticket = mintTicket({
-      user: req.headers["x-nextcloud-user-id"] || "",
+      actorId,
       request: req.headers["x-request-id"] || "",
     });
     sendJson(res, 200, {
@@ -371,6 +453,13 @@ server.on("upgrade", async (req, socket, head) => {
     return;
   }
 
+  const actorId = ticketEntry.metadata?.actorId || "";
+  if (!actorId.startsWith("nc:")) {
+    socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+
   if (RUNTIME_AUTH_MODE !== "basic" && runtimeToken() === "") {
     socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
     socket.destroy();
@@ -379,7 +468,7 @@ server.on("upgrade", async (req, socket, head) => {
 
   let target;
   try {
-    target = await upstreamWsUrl(req.url || "/");
+    target = await upstreamWsUrl(req.url || "/", actorId);
   } catch (err) {
     console.error(JSON.stringify({
       level: "error",
@@ -401,6 +490,7 @@ server.on("upgrade", async (req, socket, head) => {
     const upstream = new WebSocket(target, {
       headers: {
         "x-forwarded-prefix": "/apps/agent",
+        [TRUSTED_ACTOR_HEADER]: actorId,
       },
     });
 

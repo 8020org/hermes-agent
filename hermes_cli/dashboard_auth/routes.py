@@ -16,6 +16,7 @@ The routes:
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import defaultdict, deque
@@ -51,6 +52,53 @@ from hermes_cli.dashboard_auth.login_page import render_login_html
 _log = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _truthy_env(name: str) -> bool:
+    return (os.getenv(name, "") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _trusted_actor_for_request(request: Request, session) -> str:
+    """Resolve a server-asserted actor for the authenticated bridge principal.
+
+    The feature is compatibility-safe by default: without a configured
+    principal and strict mode, ordinary dashboard sessions keep their existing
+    identity.  Merely supplying the header never grants authority.
+    """
+    from hermes_cli.dashboard_auth.ws_tickets import canonical_actor_id
+
+    principal = (os.getenv("HERMES_TRUSTED_ACTOR_PRINCIPAL", "") or "").strip()
+    header = (
+        os.getenv("HERMES_TRUSTED_ACTOR_HEADER", "x-hermes-actor-id") or ""
+    ).strip()
+    strict = _truthy_env("HERMES_REQUIRE_TRUSTED_ACTOR")
+    asserted = request.headers.get(header, "") if header else ""
+
+    if asserted:
+        if not principal or session.user_id != principal:
+            raise HTTPException(
+                status_code=403,
+                detail="Trusted actor assertion is not allowed",
+            )
+        actor_id = canonical_actor_id(asserted)
+        if not actor_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Invalid trusted actor assertion",
+            )
+        return actor_id
+
+    if strict:
+        raise HTTPException(
+            status_code=403,
+            detail="Trusted actor assertion required",
+        )
+    return session.user_id
 
 
 def _redirect_uri(request: Request) -> str:
@@ -632,11 +680,15 @@ async def api_auth_ws_ticket(request: Request):
     # don't load the ticket store.
     from hermes_cli.dashboard_auth.ws_tickets import TTL_SECONDS, mint_ticket
 
-    ticket = mint_ticket(user_id=sess.user_id, provider=sess.provider)
+    actor_id = _trusted_actor_for_request(request, sess)
+    ticket = mint_ticket(
+        user_id=actor_id,
+        provider="nextcloud" if actor_id != sess.user_id else sess.provider,
+    )
     audit_log(
         AuditEvent.WS_TICKET_MINTED,
         provider=sess.provider,
-        user_id=sess.user_id,
+        user_id=actor_id,
         ip=_client_ip(request),
     )
     return {"ticket": ticket, "ttl_seconds": TTL_SECONDS}

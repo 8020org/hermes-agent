@@ -280,7 +280,7 @@ def _disable_nagle(ws: Any) -> None:
         _log.debug("ws TCP_NODELAY skip: %s", exc)
 
 
-async def handle_ws(ws: Any) -> None:
+async def handle_ws(ws: Any, *, actor_id: str = "") -> None:
     """Run one WebSocket session. Wire-compatible with ``tui_gateway.entry``."""
     peer = _ws_peer_label(ws)
     transport: WSTransport | None = None
@@ -289,6 +289,7 @@ async def handle_ws(ws: Any) -> None:
     dispatch_crashes = 0
     send_failures = 0
     disconnect_reason = "not_connected"
+    actor_token = server.bind_request_actor(actor_id)
 
     try:
         await ws.accept()
@@ -464,3 +465,4 @@ async def handle_ws(ws: Any) -> None:
             reaped_sessions,
             detached_sessions,
         )
+        server.reset_request_actor(actor_token)
