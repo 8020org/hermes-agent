@@ -1150,6 +1150,23 @@ def init_agent(
             print(f"🔄 Fallback chain ({len(agent._fallback_chain)} providers): " +
                   " → ".join(f"{f['model']} ({f['provider']})" for f in agent._fallback_chain))
 
+    # Tool requirement checks must see the runtime that was actually resolved
+    # above, including credential-pool and provider-fallback selections.  The
+    # once-per-turn setup repeats this binding, but that is too late for tools
+    # such as ``vision_analyze`` whose check_fn runs while the initial tool
+    # snapshot is built here.
+    try:
+        from agent.auxiliary_client import set_runtime_main
+        set_runtime_main(
+            getattr(agent, "provider", "") or "",
+            getattr(agent, "model", "") or "",
+            base_url=getattr(agent, "base_url", "") or "",
+            api_key=getattr(agent, "api_key", "") or "",
+            api_mode=getattr(agent, "api_mode", "") or "",
+        )
+    except Exception:
+        logger.debug("Failed to bind resolved runtime before tool discovery", exc_info=True)
+
     # Get available tools with filtering. Capture the registry generation this
     # snapshot is derived from FIRST, so a later concurrent refresh can tell
     # whether it holds a newer or staler view (see refresh_agent_mcp_tools).
