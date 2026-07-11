@@ -18,6 +18,12 @@ from email.utils import parseaddr
 from typing import Any, Awaitable, Callable
 from urllib.parse import quote
 
+try:
+    from nc_py_api import NextcloudException
+except ImportError:  # pragma: no cover - local adapter unit tests use fakes
+    class NextcloudException(Exception):
+        status_code = 0
+
 
 MAIL_DRAFT_VERSION = "5.10.7"
 DECK_BOARD_ID = 2
@@ -257,6 +263,15 @@ class NextcloudSemanticAdapter:
         version = os.getenv("NEXTCLOUD_8020_MAIL_VERSION", MAIL_DRAFT_VERSION).strip() if app_id == "mail" else None
         return enabled, version or None
 
+    async def _file_by_path_or_none(self, path: str) -> Any | None:
+        """Resolve a path while preserving nc-py-api's 404-as-absence semantics."""
+        try:
+            return await self.nc.files.by_path(path)
+        except NextcloudException as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+
     async def capabilities(self, arguments: dict[str, Any]) -> dict[str, Any]:
         if self._caps is not None:
             return self._caps
@@ -297,7 +312,7 @@ class NextcloudSemanticAdapter:
                 raise AdapterError("invalid_arguments", "query is invalid")
             nodes = await self.nc.files.find(["like", "name", f"%{query}%"], path)
         else:
-            selected = await self.nc.files.by_path(path)
+            selected = await self._file_by_path_or_none(path)
             if selected is not None and not bool(getattr(selected, "is_dir", False)):
                 return {"files": [_node(selected)]}
             nodes = await self.nc.files.listdir(path, depth=1, exclude_self=True)
@@ -310,7 +325,7 @@ class NextcloudSemanticAdapter:
                 raise AdapterError("invalid_arguments", "file_id must be a string or integer")
             node = await self.nc.files.by_id(file_id)
         elif args.get("path") is not None:
-            node = await self.nc.files.by_path(_safe_path(args["path"]))
+            node = await self._file_by_path_or_none(_safe_path(args["path"]))
         else:
             raise AdapterError("invalid_arguments", "path or file_id is required")
         if node is None:
@@ -386,7 +401,7 @@ class NextcloudSemanticAdapter:
             await self._ensure_parent_directories(path, user)
         dav_path = f"files/{user}/{path.removeprefix('/')}"
         await self._dav_request("PUT", dav_path, content=content, headers=headers)
-        node = await self.nc.files.by_path(path)
+        node = await self._file_by_path_or_none(path)
         if node is None:
             raise AdapterError("nextcloud_error", "Nextcloud wrote the file but metadata is unavailable", status_code=502)
         return {"file": _node(node), "created": create}
@@ -395,7 +410,7 @@ class NextcloudSemanticAdapter:
         parts = path.removeprefix("/").split("/")[:-1]
         for index in range(1, len(parts) + 1):
             current = "/" + "/".join(parts[:index])
-            existing = await self.nc.files.by_path(current)
+            existing = await self._file_by_path_or_none(current)
             if existing is not None:
                 if not bool(getattr(existing, "is_dir", False)):
                     raise AdapterError("invalid_target", "a parent path is not a directory", status_code=409)
@@ -421,7 +436,7 @@ class NextcloudSemanticAdapter:
         if str(getattr(source, "etag", "")) != _etag(args["if_match"]):
             raise AdapterError("etag_conflict", "The resource changed; refresh and retry", status_code=409)
         target_path = _safe_path(args["target_path"], "target_path")
-        if await self.nc.files.by_path(target_path) is not None:
+        if await self._file_by_path_or_none(target_path) is not None:
             raise AdapterError("target_exists", "The canonical target already exists", status_code=409)
         user = await self.nc._session.user
         await self._ensure_parent_directories(target_path, user)
@@ -440,7 +455,7 @@ class NextcloudSemanticAdapter:
             content=b"",
             headers={"Destination": destination, "Overwrite": "F", "If-Match": _etag(args["if_match"])},
         )
-        moved = await self.nc.files.by_path(target_path)
+        moved = await self._file_by_path_or_none(target_path)
         if moved is None or str(getattr(moved, "file_id", "")) != file_id:
             raise AdapterError("nextcloud_error", "Nextcloud moved the file but stable identity was not preserved", status_code=502)
         return {"file": _node(moved), "source_path": source_path, "moved": True}
@@ -526,12 +541,12 @@ class NextcloudSemanticAdapter:
         ):
             raise AdapterError("invalid_arguments", "filename must be one safe basename")
         target = target_directory.rstrip("/") + "/" + filename
-        existing = await self.nc.files.by_path(target)
+        existing = await self._file_by_path_or_none(target)
         if existing is not None:
             if bool(getattr(existing, "is_dir", False)):
                 raise AdapterError("invalid_target", "the attachment target is a directory", status_code=409)
             return {"file": _node(existing), "created": False}
-        directory = await self.nc.files.by_path(target_directory)
+        directory = await self._file_by_path_or_none(target_directory)
         if directory is None or not bool(getattr(directory, "is_dir", False)):
             raise AdapterError("invalid_target", "the case document directory does not exist", status_code=404)
         await self.nc.ocs(
@@ -539,7 +554,7 @@ class NextcloudSemanticAdapter:
             f"/index.php/apps/mail/api/messages/{match.group(1)}/attachment/{quote(attachment_id, safe='')}",
             json={"targetPath": target_directory},
         )
-        saved = await self.nc.files.by_path(target)
+        saved = await self._file_by_path_or_none(target)
         if saved is None or bool(getattr(saved, "is_dir", False)):
             raise AdapterError(
                 "mail_attachment_save_failed",

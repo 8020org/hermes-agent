@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import hmac
+import logging
 import os
 import re
 import time
@@ -16,6 +17,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 from .nextcloud_adapter import AdapterError, create_actor_adapter
+
+
+LOGGER = logging.getLogger(__name__)
 
 try:
     from nc_py_api.ex_app import AppAPIAuthMiddleware, LogLvl, set_handlers
@@ -621,6 +625,7 @@ async def internal_nextcloud(operation: str, request: Request) -> JSONResponse:
     except Exception:
         # Upstream exception strings may contain URLs or configuration.  Keep
         # the token and service topology out of model-visible results.
+        LOGGER.exception("semantic Nextcloud operation failed: %s", operation)
         return JSONResponse(
             {"success": False, "error": {"code": "nextcloud_operation_failed", "message": "Nextcloud could not complete the operation."}},
             status_code=502,
