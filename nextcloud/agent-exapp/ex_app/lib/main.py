@@ -53,6 +53,7 @@ DOWNSTREAM_HEADERS = {
 
 NEXTCLOUD_USER_HEADER = "x-nextcloud-user-id"
 REQUEST_ID_HEADER = "x-request-id"
+ORIGINAL_METHOD_HEADER = "x-8020-original-method"
 _NEXTCLOUD_UID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$")
 _UNTRUSTED_ACTOR_FIELDS = frozenset(
     {
@@ -176,6 +177,20 @@ def _bridge_request_target(path: str, request: Request) -> str:
     ]
     query = urlencode(clean_query, doseq=True)
     return f"{target}?{query}" if query else target
+
+
+def _effective_request_method(request: Request) -> str:
+    """Restore PATCH after the Nextcloud AppAPI proxy compatibility hop.
+
+    AppAPI 33 exposes GET/POST/PUT/DELETE controller routes but no PATCH
+    controller.  Caddy therefore converts only an actual public PATCH request
+    to POST and overwrites this private marker.  Ordinary client POST requests
+    have the marker stripped at the edge and cannot select an upstream method.
+    """
+    marker = request.headers.get(ORIGINAL_METHOD_HEADER, "").strip().upper()
+    if request.method == "POST" and marker == "PATCH":
+        return "PATCH"
+    return request.method
 
 
 def _strip_public_base_path(path: str) -> str:
@@ -338,13 +353,14 @@ async def _proxy_bridge_api(path: str, request: Request) -> Response:
     if request_id:
         headers[REQUEST_ID_HEADER] = request_id
 
+    method = _effective_request_method(request)
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0), follow_redirects=False) as client:
             upstream = await client.request(
-                request.method,
+                method,
                 f"{BRIDGE_URL}{target_path}",
                 headers=headers,
-                content=body if request.method not in {"GET", "HEAD"} else None,
+                content=body if method not in {"GET", "HEAD"} else None,
             )
     except Exception as exc:
         return JSONResponse({"status": "bridge_proxy_failed", "message": str(exc)}, status_code=502)

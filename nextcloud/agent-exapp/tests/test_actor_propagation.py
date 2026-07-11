@@ -22,6 +22,7 @@ def make_request(
     body: dict | None = None,
     query: str = "",
     headers: dict[str, str] | None = None,
+    method: str = "POST",
 ) -> Request:
     raw_body = json.dumps(body or {}).encode()
     request_headers = {
@@ -32,7 +33,7 @@ def make_request(
     scope = {
         "type": "http",
         "http_version": "1.1",
-        "method": "POST",
+        "method": method,
         "scheme": "https",
         "path": "/api/sessions",
         "raw_path": b"/api/sessions",
@@ -131,6 +132,27 @@ class ActorPropagationTests(unittest.IsolatedAsyncioTestCase):
     def test_non_json_body_is_not_rewritten(self):
         body = b"actor_id=nc%3Amallory&message=hello"
         self.assertIs(main._strip_untrusted_actor_fields(body, "text/plain"), body)
+
+    async def test_edge_method_marker_restores_only_post_to_patch(self):
+        request = make_request(
+            headers={main.ORIGINAL_METHOD_HEADER: "PATCH"},
+            body={"title": "Neu"},
+        )
+        with (
+            patch.object(main, "BRIDGE_URL", "http://agent-bridge:8026"),
+            patch.object(main, "_bridge_internal_token", return_value="bridge-secret"),
+            patch.object(main.httpx, "AsyncClient", FakeAsyncClient),
+        ):
+            response = await main._proxy_bridge_api("sessions/owned", request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(FakeAsyncClient.calls[0]["method"], "PATCH")
+
+        forged = make_request(
+            method="PUT",
+            headers={main.ORIGINAL_METHOD_HEADER: "PATCH"},
+        )
+        self.assertEqual(main._effective_request_method(forged), "PUT")
 
 
 if __name__ == "__main__":
