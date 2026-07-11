@@ -96,10 +96,10 @@ def _ocr_pdf(source: Path, pages: int) -> str:
     with tempfile.TemporaryDirectory(prefix="8020-invoice-ocr-") as directory:
         prefix = Path(directory) / "page"
         _run([
-            "/usr/bin/pdftoppm", "-f", "1", "-l", str(pages), "-r", "200",
-            "-png", "-singlefile" if pages == 1 else "-forcenum", str(source), str(prefix),
+            "/usr/bin/pdftoppm", "-f", "1", "-l", str(pages), "-r", "400",
+            "-gray", "-singlefile" if pages == 1 else "-forcenum", str(source), str(prefix),
         ], timeout=90)
-        images = sorted(Path(directory).glob("page*.png"))
+        images = sorted(Path(directory).glob("page*.pgm"))
         if len(images) != pages:
             raise InvoiceExtractionError("Scan-Seiten konnten nicht vollständig gerendert werden")
         texts = []
