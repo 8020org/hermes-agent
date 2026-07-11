@@ -466,6 +466,22 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("actor", serialized)
         self.assertNotIn("content", serialized)
 
+    async def test_files_event_accepts_native_webhook_script_scheduling(self):
+        adapter = self.files_event_adapter()
+        with (
+            patch.dict("os.environ", {"NEXTCLOUD_8020_AUTOMATION_OWNER": "georg"}),
+            patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)),
+            patch.object(
+                main, "_forward_source_event",
+                AsyncMock(return_value=(200, {"status": "ignored", "reason": "script"})),
+            ),
+        ):
+            response = await main.files_source_event(
+                make_request(self.files_event_payload(), username="georg", path="/events/files")
+            )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(json.loads(response.body)["status"], "scheduled")
+
     async def test_files_delivery_is_same_for_created_written_state_and_changes_with_etag(self):
         owner = {"NEXTCLOUD_8020_AUTOMATION_OWNER": "georg"}
         delivery_ids = []

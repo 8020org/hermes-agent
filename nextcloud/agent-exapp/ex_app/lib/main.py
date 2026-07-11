@@ -783,7 +783,8 @@ async def files_source_event(request: Request) -> JSONResponse:
             status_code=503,
         )
     duplicate = upstream_status == 200 and upstream.get("status") == "duplicate"
-    if upstream_status == 200 and not duplicate:
+    scheduled = upstream_status == 200 and upstream.get("status") == "ignored"
+    if upstream_status == 200 and not duplicate and not scheduled:
         return JSONResponse(
             {"accepted": False, "status": "event_forwarding_rejected"},
             status_code=502,
@@ -791,7 +792,7 @@ async def files_source_event(request: Request) -> JSONResponse:
     return JSONResponse(
         {
             "accepted": True,
-            "status": "duplicate" if duplicate else "accepted",
+            "status": "duplicate" if duplicate else "scheduled" if scheduled else "accepted",
             "delivery_id": delivery_id,
         },
         status_code=200 if duplicate else 202,
