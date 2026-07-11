@@ -829,12 +829,15 @@ async def files_source_event(request: Request) -> JSONResponse:
     if node is None:
         return JSONResponse({"accepted": False, "status": "source_not_found"}, status_code=404)
 
-    file_id = str(getattr(getattr(node, "info", None), "fileid", ""))
-    actor_path = str(getattr(node, "user_path", ""))
+    event_file_id = str(getattr(getattr(node, "info", None), "fileid", ""))
+    file_id = str(getattr(node, "file_id", ""))
+    raw_actor_path = str(getattr(node, "user_path", ""))
+    actor_path = "/" + raw_actor_path.lstrip("/")
     etag = str(getattr(node, "etag", ""))
     current_event_path = f"/{signed_uid}/files{actor_path}"
     if (
-        file_id != str(node_ref["id"])
+        event_file_id != str(node_ref["id"])
+        or not file_id
         or current_event_path != event_path
         or not actor_path.startswith("/8020/Eingang/")
         or bool(getattr(node, "is_dir", False))

@@ -234,7 +234,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         }
 
     @staticmethod
-    def files_event_adapter(*, etag='"etag-1"', path="/8020/Eingang/rechnung.pdf"):
+    def files_event_adapter(*, etag='"etag-1"', path="8020/Eingang/rechnung.pdf"):
         node = Node(path=path, file_id="42")
         node.etag = etag
         adapter = Mock()
@@ -427,7 +427,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wrong_class.status_code, 400)
         self.assertEqual(traversal.status_code, 403)
 
-        stale = self.files_event_adapter(path="/8020/Eingang/andere.pdf")
+        stale = self.files_event_adapter(path="8020/Eingang/andere.pdf")
         with (
             patch.dict("os.environ", owner),
             patch.object(main, "create_actor_adapter", AsyncMock(return_value=stale)),
