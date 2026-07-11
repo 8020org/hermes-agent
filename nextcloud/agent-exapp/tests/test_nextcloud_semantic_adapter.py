@@ -553,6 +553,7 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(saved["created"])
         self.assertEqual(saved["file"]["file_id"], "99")
+        self.assertRegex(saved["file"]["sha256"], r"^[0-9a-f]{64}$")
 
     async def test_unknown_file_write_fields_and_unconditional_write_fail_closed(self):
         with self.assertRaises(AdapterError):

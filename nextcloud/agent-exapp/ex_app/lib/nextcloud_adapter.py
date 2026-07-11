@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import hashlib
 import os
 import re
 from datetime import datetime, timezone
@@ -271,6 +272,25 @@ class NextcloudSemanticAdapter:
             if exc.status_code == 404:
                 return None
             raise
+
+    async def _attachment_file(self, node: Any) -> dict[str, Any]:
+        size = getattr(getattr(node, "info", None), "content_length", None)
+        if isinstance(size, int) and size > 25 * 1024 * 1024:
+            raise AdapterError(
+                "attachment_too_large",
+                "The saved attachment exceeds the 25 MiB verification limit",
+                status_code=409,
+            )
+        content = await self.nc.files.download(node)
+        if len(content) > 25 * 1024 * 1024:
+            raise AdapterError(
+                "attachment_too_large",
+                "The saved attachment exceeds the 25 MiB verification limit",
+                status_code=409,
+            )
+        result = _node(node)
+        result["sha256"] = hashlib.sha256(content).hexdigest()
+        return result
 
     async def capabilities(self, arguments: dict[str, Any]) -> dict[str, Any]:
         if self._caps is not None:
@@ -545,7 +565,7 @@ class NextcloudSemanticAdapter:
         if existing is not None:
             if bool(getattr(existing, "is_dir", False)):
                 raise AdapterError("invalid_target", "the attachment target is a directory", status_code=409)
-            return {"file": _node(existing), "created": False}
+            return {"file": await self._attachment_file(existing), "created": False}
         directory = await self._file_by_path_or_none(target_directory)
         if directory is None or not bool(getattr(directory, "is_dir", False)):
             raise AdapterError("invalid_target", "the case document directory does not exist", status_code=404)
@@ -561,7 +581,7 @@ class NextcloudSemanticAdapter:
                 "Mail did not create the expected attachment file",
                 status_code=502,
             )
-        return {"file": _node(saved), "created": True}
+        return {"file": await self._attachment_file(saved), "created": True}
 
     def _recipients(self, value: Any, field: str) -> list[dict[str, str]]:
         if value is None:
