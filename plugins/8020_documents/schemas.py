@@ -26,7 +26,7 @@ _CUSTOMER = _object(
         "postal_code": {"type": "string", "pattern": r"^[0-9]{5}$"},
         "city": _SHORT_TEXT,
     },
-    ["name", "email", "phone", "street", "postal_code", "city"],
+    ["name", "email", "phone"],
 )
 
 _VEHICLE = _object(

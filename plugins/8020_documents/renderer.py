@@ -52,11 +52,16 @@ def renderer_available() -> bool:
     return True
 
 
-def _exact_object(value: Any, keys: set[str], label: str) -> dict[str, Any]:
+def _exact_object(
+    value: Any,
+    keys: set[str],
+    label: str,
+    required: set[str] | None = None,
+) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise OfferValidationError(f"{label} muss ein Objekt sein")
     unknown = set(value) - keys
-    missing = keys - set(value)
+    missing = (required if required is not None else keys) - set(value)
     if unknown or missing:
         raise OfferValidationError(f"{label} hat ungültige Felder (fehlt={sorted(missing)}, unbekannt={sorted(unknown)})")
     return value
@@ -98,12 +103,21 @@ def validate_offer(raw: Any) -> dict[str, Any]:
     if match is None:
         raise OfferValidationError("case_id hat nicht das erwartete kanonische Format")
 
-    customer = _exact_object(offer["customer"], _CUSTOMER_KEYS, "customer")
-    for key, maximum in (("name", 160), ("email", 254), ("phone", 60), ("street", 160), ("city", 160)):
+    customer = _exact_object(
+        offer["customer"], _CUSTOMER_KEYS, "customer", {"name", "email", "phone"}
+    )
+    address_keys = {"street", "postal_code", "city"}
+    supplied_address_keys = address_keys & set(customer)
+    if supplied_address_keys and supplied_address_keys != address_keys:
+        raise OfferValidationError("customer-Anschrift muss vollständig sein oder entfallen")
+    for key, maximum in (("name", 160), ("email", 254), ("phone", 60)):
         customer[key] = _text(customer[key], f"customer.{key}", maximum)
-    customer["postal_code"] = _text(customer["postal_code"], "customer.postal_code", 5)
-    if not _POSTAL_RE.fullmatch(customer["postal_code"]):
-        raise OfferValidationError("customer.postal_code muss fünfstellig sein")
+    if supplied_address_keys:
+        customer["street"] = _text(customer["street"], "customer.street", 160)
+        customer["city"] = _text(customer["city"], "customer.city", 160)
+        customer["postal_code"] = _text(customer["postal_code"], "customer.postal_code", 5)
+        if not _POSTAL_RE.fullmatch(customer["postal_code"]):
+            raise OfferValidationError("customer.postal_code muss fünfstellig sein")
     if not _EMAIL_RE.fullmatch(customer["email"]):
         raise OfferValidationError("customer.email ist ungültig")
 

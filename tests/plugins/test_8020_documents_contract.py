@@ -116,6 +116,19 @@ def test_decimal_validation_rejects_float_exponent_nan_and_excess_precision():
             renderer.validate_offer(offer)
 
 
+def test_customer_address_is_optional_but_never_partial():
+    without_address = valid_offer()
+    for key in ("street", "postal_code", "city"):
+        without_address["customer"].pop(key)
+    normalized = renderer.validate_offer(without_address)
+    assert set(normalized["customer"]) == {"name", "email", "phone"}
+
+    partial = valid_offer()
+    partial["customer"].pop("city")
+    with pytest.raises(renderer.OfferValidationError, match="vollständig"):
+        renderer.validate_offer(partial)
+
+
 def test_actor_is_only_read_from_trusted_session_environment(monkeypatch, tmp_path):
     monkeypatch.setattr(renderer, "WORKSPACE_ROOTS", {"nc:georg": tmp_path})
     monkeypatch.setattr(renderer, "_render_bytes", lambda _offer: b"%PDF-1.7\nfixture\n%%EOF\n")

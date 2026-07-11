@@ -48,8 +48,10 @@ HTML_TEMPLATE = r"""<!doctype html>
 
   <section class="recipient">
     {{ customer.name }}<br>
+    {% if customer.street is defined %}
     {{ customer.street }}<br>
     {{ customer.postal_code }} {{ customer.city }}<br>
+    {% endif %}
     {{ customer.email }} · {{ customer.phone }}
   </section>
 
