@@ -230,7 +230,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
             },
             "user": {"uid": uid, "displayName": "Georg Hans"},
             "time": 1_783_779_000,
-            "authentication": {},
+            "authentication": [],
         }
 
     @staticmethod

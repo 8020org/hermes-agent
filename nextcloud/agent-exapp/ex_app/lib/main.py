@@ -791,7 +791,10 @@ async def files_source_event(request: Request) -> JSONResponse:
         or isinstance(event_time, bool)
         or not isinstance(event_time, int)
         or event_time < 0
-        or not isinstance(authentication, dict)
+        # PHP serializes an empty token map as [] while populated token maps
+        # are JSON objects.  This listener requests no ephemeral tokens, so
+        # accept only either empty representation.
+        or authentication not in ({}, [])
     ):
         return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
     if signed_uid != owner_uid or user["uid"] != signed_uid:
