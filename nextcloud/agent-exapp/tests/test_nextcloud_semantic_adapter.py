@@ -1,0 +1,343 @@
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from starlette.requests import Request
+
+
+EXAPP_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(EXAPP_ROOT))
+
+from ex_app.lib import main  # noqa: E402
+from ex_app.lib.nextcloud_adapter import (  # noqa: E402
+    AdapterError,
+    MAIL_DRAFT_VERSION,
+    NextcloudSemanticAdapter,
+    OPERATIONS,
+)
+from plugins.nextcloud_8020 import schemas  # noqa: E402
+
+
+def make_request(
+    body: object | None = None,
+    *,
+    headers: dict[str, str] | None = None,
+    username: str | None = None,
+    method: str = "POST",
+    path: str = "/internal/nextcloud/nc_file_find",
+) -> Request:
+    raw = json.dumps(body if body is not None else {}).encode()
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [
+            (key.lower().encode(), value.encode())
+            for key, value in (headers or {}).items()
+        ],
+        "client": ("127.0.0.1", 1234),
+        "server": ("agent_backend", 23000),
+    }
+    if username is not None:
+        scope["username"] = username
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if delivered:
+            return {"type": "http.disconnect"}
+        delivered = True
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    return Request(scope, receive)
+
+
+@dataclass
+class Info:
+    permissions: str = "RGDNVWCK"
+    content_length: int = 6
+    content_type: str = "text/plain"
+
+
+class Node:
+    def __init__(self, path="/8020/example.txt", file_id="42", content=b"abcdef", is_dir=False):
+        self.user_path = path
+        self.full_path = f"files/georg{path}"
+        self.file_id = file_id
+        self.etag = '"etag-1"'
+        self.name = path.rsplit("/", 1)[-1]
+        self.is_dir = is_dir
+        self.info = Info(content_length=len(content))
+        self.content = content
+
+
+class FakeFiles:
+    def __init__(self):
+        self.nodes = {
+            "42": Node(),
+            "/8020/example.txt": Node(),
+        }
+        self.find_calls = []
+
+    async def by_id(self, file_id):
+        return self.nodes.get(str(file_id))
+
+    async def by_path(self, path):
+        return self.nodes.get(path)
+
+    async def listdir(self, path, depth=1, exclude_self=True):
+        return list(self.nodes.values())
+
+    async def find(self, request, path):
+        self.find_calls.append((request, path))
+        return list(self.nodes.values())
+
+    async def download(self, node):
+        return node.content
+
+
+class FakeApps:
+    async def is_enabled(self, app_id):
+        return True
+
+
+class DavResponse:
+    def __init__(self, status_code=201, etag='"new-etag"'):
+        self.status_code = status_code
+        self.headers = {"etag": etag}
+
+
+class FakeDav:
+    def __init__(self):
+        self.calls = []
+        self.response = DavResponse()
+
+    async def request(self, method, path, **kwargs):
+        self.calls.append((method, path, kwargs))
+        return self.response
+
+
+class FakeSession:
+    def __init__(self):
+        self.adapter_dav = FakeDav()
+
+    @property
+    def user(self):
+        async def current_user():
+            return "georg"
+
+        return current_user()
+
+    def init_adapter_dav(self):
+        return None
+
+
+class FakeNotifications:
+    def __init__(self):
+        self.calls = []
+
+    async def create(self, subject, message="", link=""):
+        self.calls.append((subject, message, link))
+        return "notification-1"
+
+
+class FakeNC:
+    def __init__(self):
+        self.files = FakeFiles()
+        self.apps = FakeApps()
+        self.notifications = FakeNotifications()
+        self._session = FakeSession()
+        self.ocs_calls = []
+        self.draft_id = 71
+
+    async def ocs(self, method, path, **kwargs):
+        self.ocs_calls.append((method, path, kwargs))
+        if path == "/ocs/v2.php/apps/mail/account/list":
+            return [{"id": 1}]
+        if path.endswith("/messages"):
+            return [{"databaseId": 9, "messageId": "<stable@example.test>"}]
+        if path.startswith("/ocs/v2.php/apps/mail/message/"):
+            return {"databaseId": 9, "subject": "Fixture"}
+        if path.startswith("/index.php/apps/mail/api/drafts"):
+            return {"status": "success", "data": {"id": self.draft_id, "type": "draft"}}
+        if "/apps/deck/api/" in path:
+            return {"id": 88, "title": "Card"}
+        return []
+
+
+class SchemaParityTests(unittest.TestCase):
+    def test_adapter_operations_match_committed_plugin_schemas_exactly(self):
+        schema_by_operation = {
+            "nc_file_find": schemas.NC_FILE_FIND,
+            "nc_file_read": schemas.NC_FILE_READ,
+            "nc_file_write": schemas.NC_FILE_WRITE,
+            "nc_mail_find": schemas.NC_MAIL_FIND,
+            "nc_mail_get": schemas.NC_MAIL_GET,
+            "nc_mail_draft": schemas.NC_MAIL_DRAFT,
+            "nc_contact_upsert": schemas.NC_CONTACT_UPSERT,
+            "nc_calendar_upsert": schemas.NC_CALENDAR_UPSERT,
+            "nc_deck_card_upsert": schemas.NC_DECK_CARD_UPSERT,
+            "nc_notify": schemas.NC_NOTIFY,
+        }
+        self.assertEqual(set(OPERATIONS), set(schema_by_operation))
+        for name, schema in schema_by_operation.items():
+            parameters = schema["parameters"]
+            self.assertFalse(parameters["additionalProperties"])
+            self.assertEqual(OPERATIONS[name].allowed, frozenset(parameters["properties"]))
+            self.assertEqual(OPERATIONS[name].required, frozenset(parameters.get("required", [])))
+
+
+class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_service_token_is_required_before_trusted_actor(self):
+        request = make_request(
+            {"path": "/8020"},
+            headers={"authorization": "Bearer wrong", "x-hermes-actor-id": "nc:georg"},
+        )
+        with patch.object(main, "_nextcloud_internal_token", return_value="secret"):
+            response = await main.internal_nextcloud("nc_file_find", request)
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn(b"secret", response.body)
+
+    async def test_authenticated_route_binds_actor_and_passes_naked_arguments(self):
+        adapter = AsyncMock()
+        adapter.dispatch.return_value = {"files": []}
+        request = make_request(
+            {"path": "/8020"},
+            headers={"authorization": "Bearer secret", "x-hermes-actor-id": "nc:georg"},
+        )
+        with (
+            patch.object(main, "_nextcloud_internal_token", return_value="secret"),
+            patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)) as factory,
+        ):
+            response = await main.internal_nextcloud("nc_file_find", request)
+        self.assertEqual(response.status_code, 200)
+        factory.assert_awaited_once_with("georg")
+        adapter.dispatch.assert_awaited_once_with("nc_file_find", {"path": "/8020"})
+
+    async def test_capabilities_are_exact_booleans_and_use_server_probe_actor(self):
+        adapter = AsyncMock()
+        adapter.capabilities.return_value = {
+            "capabilities": {
+                "files": {"available": True, "version": None},
+                "mail": {"available": True, "version": MAIL_DRAFT_VERSION},
+                "mail_draft": {"available": True, "version": MAIL_DRAFT_VERSION},
+                "contacts": {"available": False, "version": None},
+                "calendar": {"available": True, "version": None},
+                "deck": {"available": True, "version": "1.17.4"},
+                "notifications": {"available": True, "version": None},
+            }
+        }
+        request = make_request(
+            method="GET", path="/internal/nextcloud/capabilities",
+            headers={"authorization": "Bearer secret"},
+        )
+        with (
+            patch.object(main, "_nextcloud_internal_token", return_value="secret"),
+            patch.dict("os.environ", {"NEXTCLOUD_8020_CAPABILITY_USER": "georg"}),
+            patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)) as factory,
+        ):
+            response = await main.internal_nextcloud_capabilities(request)
+        payload = json.loads(response.body)
+        factory.assert_awaited_once_with("georg")
+        self.assertEqual(payload["capabilities"]["mail_read"], True)
+        self.assertEqual(payload["capabilities"]["contacts"], False)
+        self.assertIs(type(payload["capabilities"]["files"]), bool)
+
+    async def test_mail_event_requires_appapi_actor_and_fails_closed_after_normalization(self):
+        payload = {
+            "message_uri": "https://georghans.de/ocs/v2.php/apps/mail/message/42",
+            "event_reference": "mail:fixture:42",
+        }
+        missing = await main.mail_new_message_event(make_request(payload))
+        self.assertEqual(missing.status_code, 401)
+        accepted = await main.mail_new_message_event(make_request(payload, username="georg"))
+        body = json.loads(accepted.body)
+        self.assertEqual(accepted.status_code, 503)
+        self.assertFalse(body["accepted"])
+        self.assertEqual(body["source"]["actor"], "nc:georg")
+
+
+class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.nc = FakeNC()
+        self.adapter = NextcloudSemanticAdapter(self.nc, "georg")
+
+    async def test_file_read_honors_max_bytes_and_file_write_is_conditional(self):
+        read = await self.adapter.dispatch("nc_file_read", {"file_id": "42", "max_bytes": 3})
+        self.assertEqual(base64.b64decode(read["content_base64"]), b"abc")
+        self.assertTrue(read["truncated"])
+        await self.adapter.dispatch(
+            "nc_file_write",
+            {
+                "path": "/8020/example.txt", "content": "new", "if_match": '"etag-1"',
+                "content_type": "text/plain",
+            },
+        )
+        method, path, kwargs = self.nc._session.adapter_dav.calls[-1]
+        self.assertEqual((method, path), ("PUT", "files/georg/8020/example.txt"))
+        self.assertEqual(kwargs["headers"]["If-Match"], '"etag-1"')
+
+    async def test_unknown_file_write_fields_and_unconditional_write_fail_closed(self):
+        with self.assertRaises(AdapterError):
+            await self.adapter.dispatch("nc_file_write", {"path": "/8020/x", "content": "x", "url": "https://evil"})
+        with self.assertRaises(AdapterError):
+            await self.adapter.dispatch("nc_file_write", {"path": "/8020/x", "content": "x"})
+
+    async def test_draft_is_version_pinned_uses_cloud_file_and_has_no_send_path(self):
+        result = await self.adapter.dispatch(
+            "nc_mail_draft",
+            {
+                "account_id": 1, "subject": "Antwort", "body_plain": "Text",
+                "to": [{"name": "Kunde", "email": "kunde@example.test"}],
+                "attachment_file_ids": ["42"],
+            },
+        )
+        self.assertEqual(result["draft_id"], 71)
+        method, path, kwargs = self.nc.ocs_calls[-1]
+        self.assertEqual((method, path), ("POST", "/index.php/apps/mail/api/drafts"))
+        self.assertEqual(kwargs["json"]["attachments"], [{"type": "cloud", "fileName": "/8020/example.txt"}])
+        self.assertNotIn("send", path)
+
+    async def test_calendar_has_no_attendee_surface_and_deck_is_fixed_to_configured_stack(self):
+        await self.adapter.dispatch(
+            "nc_calendar_upsert",
+            {
+                "uid": "followup-1", "summary": "Follow-up",
+                "start": "2026-07-12T10:00:00+00:00", "end": "2026-07-12T10:30:00+00:00",
+            },
+        )
+        calendar_body = self.nc._session.adapter_dav.calls[-1][2]["data"]
+        self.assertNotIn("ATTENDEE", calendar_body)
+        await self.adapter.dispatch(
+            "nc_deck_card_upsert",
+            {"case_id": "CASE-1", "title": "Angebot", "state": "braucht_mensch"},
+        )
+        method, path, _kwargs = self.nc.ocs_calls[-1]
+        self.assertEqual(method, "POST")
+        self.assertIn("/boards/2/stacks/7/cards", path)
+
+    async def test_notification_accepts_only_local_native_target(self):
+        result = await self.adapter.dispatch(
+            "nc_notify",
+            {"kind": "completion", "subject": "Fertig", "message": "Erstellt", "native_target": "/index.php/f/42"},
+        )
+        self.assertEqual(result["notification_id"], "notification-1")
+        with self.assertRaises(AdapterError):
+            await self.adapter.dispatch(
+                "nc_notify",
+                {"kind": "completion", "subject": "Fertig", "message": "X", "native_target": "https://evil.test"},
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

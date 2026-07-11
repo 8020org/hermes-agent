@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hmac
 import os
 import re
 import time
@@ -12,6 +13,8 @@ from urllib.parse import parse_qsl, quote, urlencode
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
+
+from .nextcloud_adapter import AdapterError, create_actor_adapter
 
 try:
     from nc_py_api.ex_app import AppAPIAuthMiddleware, LogLvl, set_handlers
@@ -54,6 +57,7 @@ DOWNSTREAM_HEADERS = {
 NEXTCLOUD_USER_HEADER = "x-nextcloud-user-id"
 REQUEST_ID_HEADER = "x-request-id"
 ORIGINAL_METHOD_HEADER = "x-8020-original-method"
+HERMES_ACTOR_HEADER = "x-hermes-actor-id"
 _NEXTCLOUD_UID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$")
 _UNTRUSTED_ACTOR_FIELDS = frozenset(
     {
@@ -97,7 +101,7 @@ APP = FastAPI(title=APP_NAME, lifespan=lifespan)
 if AppAPIAuthMiddleware is not None and (
     AUTH_MODE == "required" or (AUTH_MODE == "auto" and _has_nextcloud_app_config())
 ):
-    APP.add_middleware(AppAPIAuthMiddleware)
+    APP.add_middleware(AppAPIAuthMiddleware, disable_for=["internal/nextcloud*"])
 
 
 @APP.get("/heartbeat")
@@ -157,6 +161,46 @@ def _bridge_internal_token() -> str:
     if not BRIDGE_TOKEN:
         BRIDGE_TOKEN = _secret_from_env("AGENT_BRIDGE_INTERNAL_TOKEN", "AGENT_BRIDGE_INTERNAL_TOKEN_FILE")
     return BRIDGE_TOKEN
+
+
+def _nextcloud_internal_token() -> str:
+    """Return the semantic-adapter secret, with the deployment bridge fallback."""
+    token = _secret_from_env(
+        "NEXTCLOUD_8020_INTERNAL_TOKEN", "NEXTCLOUD_8020_INTERNAL_TOKEN_FILE"
+    )
+    return token or _bridge_internal_token()
+
+
+def _bearer_token(request: Request) -> str:
+    scheme, separator, value = request.headers.get("authorization", "").partition(" ")
+    if separator and scheme.lower() == "bearer":
+        return value.strip()
+    return ""
+
+
+def _trusted_internal_actor(request: Request, expected_token: str) -> tuple[str, str | None]:
+    """Authenticate the service first, then parse the trusted ``nc:<uid>`` actor."""
+    supplied = _bearer_token(request)
+    if not expected_token:
+        return "", "not_configured"
+    if not supplied or not hmac.compare_digest(supplied.encode(), expected_token.encode()):
+        return "", "unauthorized"
+    actor = request.headers.get(HERMES_ACTOR_HEADER, "").strip()
+    if not actor.startswith("nc:"):
+        return "", "actor_required"
+    uid = actor[3:]
+    if not _NEXTCLOUD_UID_RE.fullmatch(uid):
+        return "", "actor_required"
+    return uid, None
+
+
+def _internal_service_authenticated(request: Request, expected_token: str) -> bool:
+    supplied = _bearer_token(request)
+    return bool(
+        expected_token
+        and supplied
+        and hmac.compare_digest(supplied.encode(), expected_token.encode())
+    )
 
 
 def _request_target(path: str, request: Request) -> str:
@@ -423,6 +467,137 @@ async def _proxy_runtime(path: str, request: Request) -> Response:
     )
 
 
+@APP.get("/internal/nextcloud/capabilities")
+async def internal_nextcloud_capabilities(request: Request) -> JSONResponse:
+    expected_token = _nextcloud_internal_token()
+    if not expected_token:
+        return JSONResponse({"success": False, "error": {"code": "adapter_not_configured", "message": "Internal Nextcloud adapter authentication is not configured."}}, status_code=503)
+    if not _internal_service_authenticated(request, expected_token):
+        return JSONResponse({"success": False, "error": {"code": "unauthorized", "message": "Internal service authentication failed."}}, status_code=401)
+    probe_uid = os.getenv("NEXTCLOUD_8020_CAPABILITY_USER", "").strip()
+    if not _NEXTCLOUD_UID_RE.fullmatch(probe_uid):
+        return JSONResponse(
+            {
+                "success": True,
+                "capabilities": {
+                    "files": False, "mail_read": False, "mail_draft": False,
+                    "contacts": False, "calendar": False, "deck": False,
+                    "notifications": False,
+                },
+                "versions": {"mail": os.getenv("NEXTCLOUD_8020_MAIL_VERSION", "").strip() or None},
+            }
+        )
+    try:
+        adapter = await create_actor_adapter(probe_uid)
+        details = (await adapter.capabilities({}))["capabilities"]
+    except Exception:
+        return JSONResponse(
+            {"success": False, "error": {"code": "capability_probe_failed", "message": "Nextcloud capability probing failed."}},
+            status_code=503,
+        )
+    flags = {
+        "files": bool(details["files"]["available"]),
+        "mail_read": bool(details["mail"]["available"]),
+        "mail_draft": bool(details["mail_draft"]["available"]),
+        "contacts": bool(details["contacts"]["available"]),
+        "calendar": bool(details["calendar"]["available"]),
+        "deck": bool(details["deck"]["available"]),
+        "notifications": bool(details["notifications"]["available"]),
+    }
+    return JSONResponse(
+        {"success": True, "capabilities": flags, "versions": {name: item.get("version") for name, item in details.items()}}
+    )
+
+
+@APP.post("/internal/nextcloud/{operation}")
+async def internal_nextcloud(operation: str, request: Request) -> JSONResponse:
+    expected_token = _nextcloud_internal_token()
+    actor_uid, auth_error = _trusted_internal_actor(request, expected_token)
+    if auth_error == "not_configured":
+        return JSONResponse(
+            {"status": "adapter_not_configured", "message": "Internal Nextcloud adapter authentication is not configured."},
+            status_code=503,
+        )
+    if auth_error == "unauthorized":
+        return JSONResponse(
+            {"status": "unauthorized", "message": "Internal service authentication failed."},
+            status_code=401,
+        )
+    if auth_error:
+        return JSONResponse(
+            {"status": "nextcloud_actor_required", "message": "A trusted nc:<uid> actor is required."},
+            status_code=401,
+        )
+    try:
+        arguments = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse(
+            {"status": "invalid_request", "message": "A JSON request object is required."},
+            status_code=400,
+        )
+    if not isinstance(arguments, dict):
+        return JSONResponse(
+            {"success": False, "error": {"code": "invalid_request", "message": "Arguments must be a JSON object."}},
+            status_code=400,
+        )
+    try:
+        adapter = await create_actor_adapter(actor_uid)
+        result = await adapter.dispatch(operation, arguments)
+    except AdapterError as exc:
+        body: dict[str, Any] = {"success": False, "error": {"code": exc.code, "message": exc.message}}
+        if exc.details:
+            body["error"]["details"] = exc.details
+        return JSONResponse(body, status_code=exc.status_code)
+    except Exception:
+        # Upstream exception strings may contain URLs or configuration.  Keep
+        # the token and service topology out of model-visible results.
+        return JSONResponse(
+            {"success": False, "error": {"code": "nextcloud_operation_failed", "message": "Nextcloud could not complete the operation."}},
+            status_code=502,
+        )
+    return JSONResponse({"success": True, "operation": operation, "result": result})
+
+
+_MAIL_EVENT_URI_RE = re.compile(
+    r"^https?://[^/]+/ocs/v2\.php/apps/mail/message/[1-9][0-9]*$"
+)
+_EVENT_REFERENCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}$")
+
+
+@APP.post("/events/mail/new-message")
+async def mail_new_message_event(request: Request) -> JSONResponse:
+    owner_uid = _verified_nextcloud_uid(request)
+    if not owner_uid:
+        return JSONResponse(
+            {"accepted": False, "status": "nextcloud_actor_required"}, status_code=401
+        )
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+    if not isinstance(payload, dict) or set(payload) != {"message_uri", "event_reference"}:
+        return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+    message_uri = payload.get("message_uri")
+    event_reference = payload.get("event_reference")
+    if (
+        not isinstance(message_uri, str)
+        or not _MAIL_EVENT_URI_RE.fullmatch(message_uri)
+        or not isinstance(event_reference, str)
+        or not _EVENT_REFERENCE_RE.fullmatch(event_reference)
+    ):
+        return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+    source = {
+        "kind": "nextcloud_mail_message",
+        "actor": f"nc:{owner_uid}",
+        "message_uri": message_uri,
+        "event_reference": event_reference,
+    }
+    return JSONResponse(
+        {"accepted": False, "status": "event_forwarding_not_configured", "source": source},
+        status_code=503,
+    )
+
+
 @APP.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"])
 async def proxy_api(path: str, request: Request) -> Response:
     return await _proxy_bridge_api(path, request)
@@ -445,7 +620,7 @@ def main() -> None:
 
     uvicorn.run(
         "ex_app.lib.main:APP",
-        host=os.getenv("APP_HOST", "0.0.0.0"),
+        host=os.getenv("NEXTCLOUD_8020_BIND_HOST", os.getenv("APP_HOST", "0.0.0.0")),
         port=int(os.getenv("APP_PORT", "23000")),
         proxy_headers=True,
     )
