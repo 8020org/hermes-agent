@@ -162,8 +162,15 @@ async def _reconcile_files_webhooks(nc: Any) -> None:
             continue
         # Keep setup idempotent if a previous enable attempt was interrupted.
         for duplicate in exact[1:]:
-            listener_id = duplicate.get("id")
-            if isinstance(listener_id, int) and listener_id > 0:
+            raw_listener_id = duplicate.get("id")
+            listener_id = (
+                int(raw_listener_id)
+                if isinstance(raw_listener_id, (int, str))
+                and not isinstance(raw_listener_id, bool)
+                and str(raw_listener_id).isdigit()
+                else 0
+            )
+            if listener_id > 0:
                 await nc.ocs(
                     "DELETE",
                     f"/ocs/v2.php/apps/webhook_listeners/api/v1/webhooks/{listener_id}",
