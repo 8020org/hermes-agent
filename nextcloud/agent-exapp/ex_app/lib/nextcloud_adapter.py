@@ -581,11 +581,29 @@ class NextcloudSemanticAdapter:
             directory = await self._file_by_path_or_none(target_directory)
         if directory is None or not bool(getattr(directory, "is_dir", False)):
             raise AdapterError("invalid_target", "the case document directory is unavailable", status_code=404)
-        await self.nc.ocs(
-            "POST",
-            f"/index.php/apps/mail/api/messages/{match.group(1)}/attachment/{quote(attachment_id, safe='')}",
-            json={"targetPath": target_directory},
+        save_path = (
+            f"/index.php/apps/mail/api/messages/{match.group(1)}/attachment/"
+            f"{quote(attachment_id, safe='')}"
         )
+        response = await self.nc._session.request(
+            "POST",
+            save_path,
+            json={"targetPath": target_directory},
+            headers={"OCS-APIRequest": "true", "Accept": "application/json"},
+            allow_redirects=False,
+        )
+        if response.status_code not in {200, 201, 202, 204}:
+            if response.status_code in {401, 403}:
+                raise AdapterError(
+                    "permission_denied",
+                    "Nextcloud denied attachment saving",
+                    status_code=403,
+                )
+            raise AdapterError(
+                "mail_attachment_save_failed",
+                "Mail rejected attachment saving",
+                status_code=502,
+            )
         saved = await self._file_by_path_or_none(target)
         if saved is None or bool(getattr(saved, "is_dir", False)):
             raise AdapterError(

@@ -141,6 +141,7 @@ class FakeDav:
 class FakeSession:
     def __init__(self):
         self.adapter_dav = FakeDav()
+        self.calls = []
 
     @property
     def user(self):
@@ -151,6 +152,13 @@ class FakeSession:
 
     def init_adapter_dav(self):
         return None
+
+    async def request(self, method, path, **kwargs):
+        self.calls.append((method, path, kwargs))
+        if method == "POST" and "/api/messages/" in path and "/attachment/" in path:
+            target = kwargs["json"]["targetPath"] + "/VIN-Anna-Becker.png"
+            self._owner.files.nodes[target] = Node(path=target, file_id="99", content=b"png")
+        return DavResponse(200)
 
 
 class FakeNotifications:
@@ -168,15 +176,12 @@ class FakeNC:
         self.apps = FakeApps()
         self.notifications = FakeNotifications()
         self._session = FakeSession()
+        self._session._owner = self
         self.ocs_calls = []
         self.draft_id = 71
 
     async def ocs(self, method, path, **kwargs):
         self.ocs_calls.append((method, path, kwargs))
-        if method == "POST" and "/api/messages/" in path and "/attachment/" in path:
-            target = kwargs["json"]["targetPath"] + "/VIN-Anna-Becker.png"
-            self.files.nodes[target] = Node(path=target, file_id="99", content=b"png")
-            return {}
         if path == "/ocs/v2.php/apps/mail/account/list":
             return [{"id": 1}]
         if path.endswith("/messages"):
@@ -570,6 +575,10 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(saved["created"])
         self.assertEqual(saved["file"]["file_id"], "99")
         self.assertRegex(saved["file"]["sha256"], r"^[0-9a-f]{64}$")
+        method, path, kwargs = self.nc._session.calls[-1]
+        self.assertEqual(method, "POST")
+        self.assertEqual(path, "/index.php/apps/mail/api/messages/9/attachment/1.2")
+        self.assertEqual(kwargs["json"], {"targetPath": "/8020/Vorgänge/2026/V-20260710-A7K3/Dokumente"})
 
     async def test_mail_attachment_save_materializes_only_canonical_document_folder(self):
         target_directory = "/8020/Vorgänge/2026/V-20260710-A7K3/Dokumente"
