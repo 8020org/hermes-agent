@@ -1,0 +1,13 @@
+ARG BASE_IMAGE=localhost/8020-hermes:719d989c0b49ce93c6c6bd71985402bd15ddb69c
+FROM ${BASE_IMAGE}
+
+USER root
+COPY --chown=root:root --chmod=a+rX,go-w tui_gateway /opt/hermes/tui_gateway
+
+ARG HERMES_GIT_SHA
+ARG HERMES_UPSTREAM_SHA
+RUN printf '%s\n' "${HERMES_GIT_SHA}" > /opt/hermes/.hermes_build_sha \
+    && printf '%s\n' "${HERMES_UPSTREAM_SHA}" > /opt/hermes/.hermes_upstream_sha
+
+LABEL org.opencontainers.image.revision="${HERMES_GIT_SHA}" \
+      de.8020.hermes.upstream="${HERMES_UPSTREAM_SHA}"
