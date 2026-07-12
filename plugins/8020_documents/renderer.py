@@ -5,21 +5,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import re
-import tempfile
 from copy import deepcopy
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from pathlib import Path
 from typing import Any
 
 from jinja2 import Environment, StrictUndefined, select_autoescape
+from plugins.nextcloud_8020.client import call as nextcloud_call
 
 from .template import HTML_TEMPLATE, TEMPLATE_VERSION
 
-
-WORKSPACE_ROOTS = {"nc:georg": Path("/workspaces/georg/nextcloud")}
+ALLOWED_ACTORS = frozenset({"nc:georg"})
 _CASE_RE = re.compile(r"^V-(?P<year>[0-9]{4})[0-9]{4}-[A-Z0-9]{4,12}$")
 _VIN_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")
 _POSTAL_RE = re.compile(r"^[0-9]{5}$")
@@ -249,64 +246,62 @@ def _render_bytes(offer: dict[str, Any]) -> bytes:
     return pdf
 
 
-def _actor_root() -> tuple[str, Path]:
+def _actor() -> str:
     try:
         from gateway.session_context import get_session_env
 
         actor = str(get_session_env("HERMES_SESSION_USER_ID") or "").strip()
     except Exception:
         actor = ""
-    if actor not in WORKSPACE_ROOTS:
+    if actor not in ALLOWED_ACTORS:
         raise PermissionError("render_offer_pdf ist nur für die konfigurierte Nextcloud-Sitzung verfügbar")
-    return actor, WORKSPACE_ROOTS[actor]
+    return actor
 
 
-def _target_path(root: Path, offer: dict[str, Any]) -> Path:
+def _target_path(offer: dict[str, Any]) -> str:
     match = _CASE_RE.fullmatch(offer["case_id"])
     assert match is not None
-    workspace = root.resolve(strict=False)
-    target = workspace.joinpath(
-        "8020", "Vorgänge", match.group("year"), offer["case_id"], "Dokumente",
-        f"Angebot-{offer['case_id']}.pdf",
+    return (
+        f"/8020/Vorgänge/{match.group('year')}/{offer['case_id']}/Dokumente/"
+        f"Angebot-{offer['case_id']}.pdf"
     )
-    resolved_parent = target.parent.resolve(strict=False)
-    if not resolved_parent.is_relative_to(workspace):
-        raise PermissionError("Zielpfad verlässt den erlaubten Nextcloud-Arbeitsbereich")
-    return target
 
 
 def render_offer(raw: Any) -> dict[str, str]:
     """Validate, render in memory, and atomically materialize the canonical file."""
     offer = validate_offer(raw)
-    _actor, root = _actor_root()
-    target = _target_path(root, offer)
+    _actor()
+    target = _target_path(offer)
     pdf = _render_bytes(offer)
     digest = hashlib.sha256(pdf).hexdigest()
-
-    if target.is_symlink():
-        raise PermissionError("Der kanonische PDF-Pfad darf kein symbolischer Link sein")
-    if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == digest:
-        status = "unchanged"
-    else:
-        status = "updated" if target.exists() else "created"
-        target.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-        fd, temporary_name = tempfile.mkstemp(prefix=".angebot-", suffix=".pdf.tmp", dir=target.parent)
-        temporary = Path(temporary_name)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(pdf)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.chmod(temporary, 0o640)
-            os.replace(temporary, target)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-    relative = "/" + target.relative_to(root.resolve(strict=False)).as_posix()
+    raw = nextcloud_call(
+        "nc_offer_pdf_write",
+        {
+            "path": target,
+            "content_base64": base64.b64encode(pdf).decode("ascii"),
+            "sha256": digest,
+        },
+    )
+    try:
+        response = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Nextcloud lieferte keine gültige PDF-Schreibbestätigung") from exc
+    result = response.get("result") if isinstance(response, dict) else None
+    file_result = result.get("file") if isinstance(result, dict) else None
+    if (
+        response.get("success") is not True
+        or not isinstance(file_result, dict)
+        or str(file_result.get("path", "")).removeprefix("/") != target.removeprefix("/")
+        or file_result.get("sha256") != digest
+        or result.get("status") not in {"created", "updated", "unchanged"}
+    ):
+        raise RuntimeError("Nextcloud konnte das Angebot-PDF nicht actor-gebunden bestätigen")
     return {
-        "status": status,
-        "path": relative,
+        "status": result["status"],
+        "path": target,
         "sha256": digest,
+        "file_id": str(file_result["file_id"]),
+        "link": str(file_result["link"]),
         "template_version": TEMPLATE_VERSION,
-        "next_step": "nc_file_find mit diesem path aufrufen, um den nativen Nextcloud-Vorschaulink zu erhalten.",
+        "next_step": "nc_file_find mit diesem path aufrufen, um die native Nextcloud-Datei erneut zu bestätigen.",
     }

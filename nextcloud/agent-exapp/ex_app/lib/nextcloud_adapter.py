@@ -37,6 +37,11 @@ _UID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,191}$")
 _PATH_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _ETAG_RE = re.compile(r'^"[^"\r\n]+"$|^[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}$')
 _ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,191}$")
+_OFFER_PDF_PATH_RE = re.compile(
+    r"^/8020/Vorgänge/(?P<year>[0-9]{4})/(?P<case>V-(?P=year)[0-9]{4}-[A-Z0-9]{4,12})/"
+    r"Dokumente/Angebot-(?P=case)\.pdf$"
+)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class AdapterError(Exception):
@@ -131,6 +136,19 @@ OPERATIONS: dict[str, Operation] = {
     "nc_notify": Operation(
         "notify", frozenset({"kind", "subject", "message", "native_target"}),
         frozenset({"kind", "subject", "message"}), "notifications"
+    ),
+}
+
+# Renderer-only persistence seams are authenticated and actor-bound through the
+# same adapter, but intentionally have no model-facing tool schema.  This keeps
+# binary PDF materialization inside Nextcloud's Files authority without giving
+# the model a generic base64 upload primitive.
+PRIVATE_OPERATIONS: dict[str, Operation] = {
+    "nc_offer_pdf_write": Operation(
+        "offer_pdf_write",
+        frozenset({"path", "content_base64", "sha256"}),
+        frozenset({"path", "content_base64", "sha256"}),
+        "files",
     ),
 }
 
@@ -236,11 +254,12 @@ class NextcloudSemanticAdapter:
         self._caps: dict[str, Any] | None = None
 
     async def dispatch(self, operation_name: str, arguments: Any) -> dict[str, Any]:
-        if operation_name not in OPERATIONS:
+        operations = {**OPERATIONS, **PRIVATE_OPERATIONS}
+        if operation_name not in operations:
             raise AdapterError("unknown_operation", "Unknown semantic Nextcloud operation", status_code=404)
         if not isinstance(arguments, dict):
             raise AdapterError("invalid_arguments", "arguments must be an object")
-        operation = OPERATIONS[operation_name]
+        operation = operations[operation_name]
         unknown = sorted(set(arguments) - operation.allowed)
         missing = sorted(operation.required - set(arguments))
         if unknown or missing:
@@ -426,6 +445,56 @@ class NextcloudSemanticAdapter:
         if node is None:
             raise AdapterError("nextcloud_error", "Nextcloud wrote the file but metadata is unavailable", status_code=502)
         return {"file": _node(node), "created": create}
+
+    async def offer_pdf_write(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Idempotently materialize one renderer-produced canonical offer PDF."""
+        path = _safe_path(args["path"])
+        if _OFFER_PDF_PATH_RE.fullmatch(path) is None:
+            raise AdapterError("invalid_target", "Offer PDF path is not canonical")
+        expected_sha256 = _require_type(args["sha256"], str, "sha256")
+        if _SHA256_RE.fullmatch(expected_sha256) is None:
+            raise AdapterError("invalid_arguments", "sha256 is invalid")
+        encoded = _require_type(args["content_base64"], str, "content_base64")
+        try:
+            content = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise AdapterError("invalid_arguments", "content_base64 is invalid") from exc
+        if not content or len(content) > 10 * 1024 * 1024:
+            raise AdapterError("invalid_arguments", "Offer PDF exceeds the 10 MiB adapter limit")
+        if not content.startswith(b"%PDF-") or b"%%EOF" not in content[-1024:]:
+            raise AdapterError("invalid_document", "Offer PDF is structurally invalid")
+        if hashlib.sha256(content).hexdigest() != expected_sha256:
+            raise AdapterError("invalid_document", "Offer PDF digest does not match")
+
+        existing = await self._file_by_path_or_none(path)
+        if existing is not None:
+            if bool(getattr(existing, "is_dir", False)):
+                raise AdapterError("invalid_target", "Offer PDF target is a directory", status_code=409)
+            current = await self.nc.files.download(existing)
+            if hashlib.sha256(current).hexdigest() == expected_sha256:
+                result = _node(existing)
+                result["sha256"] = expected_sha256
+                return {"file": result, "status": "unchanged"}
+            headers = {"If-Match": _etag(str(getattr(existing, "etag", ""))), "Content-Type": "application/pdf"}
+            status = "updated"
+        else:
+            user = await self.nc._session.user
+            await self._ensure_parent_directories(path, user)
+            headers = {"If-None-Match": "*", "Content-Type": "application/pdf"}
+            status = "created"
+
+        user = await self.nc._session.user
+        dav_path = f"files/{user}/{path.removeprefix('/')}"
+        await self._dav_request("PUT", dav_path, content=content, headers=headers)
+        node = await self._file_by_path_or_none(path)
+        if node is None:
+            raise AdapterError("nextcloud_error", "Nextcloud wrote the PDF but metadata is unavailable", status_code=502)
+        persisted = await self.nc.files.download(node)
+        if hashlib.sha256(persisted).hexdigest() != expected_sha256:
+            raise AdapterError("nextcloud_error", "Persisted offer PDF verification failed", status_code=502)
+        result = _node(node)
+        result["sha256"] = expected_sha256
+        return {"file": result, "status": status}
 
     async def _ensure_parent_directories(self, path: str, user: str) -> None:
         parts = path.removeprefix("/").split("/")[:-1]

@@ -22,6 +22,7 @@ from ex_app.lib.nextcloud_adapter import (  # noqa: E402
     MAIL_DRAFT_VERSION,
     NextcloudSemanticAdapter,
     OPERATIONS,
+    PRIVATE_OPERATIONS,
 )
 from plugins.nextcloud_8020 import schemas  # noqa: E402
 
@@ -246,6 +247,7 @@ class SchemaParityTests(unittest.TestCase):
             "nc_notify": schemas.NC_NOTIFY,
         }
         self.assertEqual(set(OPERATIONS), set(schema_by_operation))
+        self.assertEqual(set(PRIVATE_OPERATIONS), {"nc_offer_pdf_write"})
         for name, schema in schema_by_operation.items():
             parameters = schema["parameters"]
             self.assertFalse(parameters["additionalProperties"])
@@ -645,6 +647,41 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
             await self.adapter.dispatch("nc_file_write", {"path": "/8020/x", "content": "x", "url": "https://evil"})
         with self.assertRaises(AdapterError):
             await self.adapter.dispatch("nc_file_write", {"path": "/8020/x", "content": "x"})
+
+    async def test_renderer_private_pdf_write_is_canonical_binary_and_idempotent(self):
+        path = "/8020/Vorgänge/2026/V-20260710-A7K3/Dokumente/Angebot-V-20260710-A7K3.pdf"
+        pdf = b"%PDF-1.7\nfixture\n%%EOF\n"
+        digest = hashlib.sha256(pdf).hexdigest()
+        encoded = base64.b64encode(pdf).decode("ascii")
+
+        async def write_file(_method, dav_path, *, content, headers):
+            self.assertEqual(dav_path, "files/georg" + path)
+            self.assertEqual(content, pdf)
+            self.assertEqual(headers["Content-Type"], "application/pdf")
+            node = Node(path=path, file_id="8020", content=pdf)
+            self.nc.files.nodes[path] = node
+            self.nc.files.nodes["8020"] = node
+            return DavResponse(201)
+
+        self.adapter._dav_request = AsyncMock(side_effect=write_file)
+        first = await self.adapter.dispatch(
+            "nc_offer_pdf_write",
+            {"path": path, "content_base64": encoded, "sha256": digest},
+        )
+        replay = await self.adapter.dispatch(
+            "nc_offer_pdf_write",
+            {"path": path, "content_base64": encoded, "sha256": digest},
+        )
+        self.assertEqual(first["status"], "created")
+        self.assertEqual(replay["status"], "unchanged")
+        self.assertEqual(first["file"]["sha256"], digest)
+        self.adapter._dav_request.assert_awaited_once()
+
+        with self.assertRaises(AdapterError):
+            await self.adapter.dispatch(
+                "nc_offer_pdf_write",
+                {"path": "/8020/not-canonical.pdf", "content_base64": encoded, "sha256": digest},
+            )
 
     async def test_draft_is_version_pinned_uses_cloud_file_and_syncs_without_send(self):
         result = await self.adapter.dispatch(

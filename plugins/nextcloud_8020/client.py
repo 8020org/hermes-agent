@@ -28,6 +28,7 @@ _OPERATIONS = frozenset(
         "nc_calendar_upsert",
         "nc_deck_card_upsert",
         "nc_notify",
+        "nc_offer_pdf_write",
     }
 )
 _FORBIDDEN_ARGUMENTS = frozenset(

@@ -133,9 +133,24 @@ def test_customer_address_is_optional_but_never_partial():
         renderer.validate_offer(partial)
 
 
-def test_actor_is_only_read_from_trusted_session_environment(monkeypatch, tmp_path):
-    monkeypatch.setattr(renderer, "WORKSPACE_ROOTS", {"nc:georg": tmp_path})
+def _nextcloud_write_result(arguments: dict, status: str = "created") -> str:
+    return json.dumps({
+        "success": True,
+        "result": {
+            "status": status,
+            "file": {
+                "file_id": "8020",
+                "path": arguments["path"].removeprefix("/"),
+                "link": "/index.php/f/8020",
+                "sha256": arguments["sha256"],
+            },
+        },
+    })
+
+
+def test_actor_is_only_read_from_trusted_session_environment(monkeypatch):
     monkeypatch.setattr(renderer, "_render_bytes", lambda _offer: b"%PDF-1.7\nfixture\n%%EOF\n")
+    monkeypatch.setattr(renderer, "nextcloud_call", lambda _operation, args: _nextcloud_write_result(args))
     try:
         set_session_vars(user_id="")
         with pytest.raises(PermissionError):
@@ -154,33 +169,40 @@ def test_actor_is_only_read_from_trusted_session_environment(monkeypatch, tmp_pa
         reset_session_vars()
 
 
-def test_validation_and_render_failure_leave_workspace_untouched(monkeypatch, tmp_path):
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    monkeypatch.setattr(renderer, "WORKSPACE_ROOTS", {"nc:georg": workspace})
+def test_validation_and_render_failure_never_calls_nextcloud(monkeypatch):
+    calls = []
+    monkeypatch.setattr(renderer, "nextcloud_call", lambda *args: calls.append(args))
     try:
         set_session_vars(user_id="nc:georg")
         bad = valid_offer()
         bad["totals"]["gross"] = "1.00"
         with pytest.raises(renderer.OfferValidationError):
             renderer.render_offer(bad)
-        assert list(workspace.iterdir()) == []
+        assert calls == []
 
         monkeypatch.setattr(renderer, "_render_bytes", lambda _offer: (_ for _ in ()).throw(RuntimeError("boom")))
         with pytest.raises(RuntimeError, match="boom"):
             renderer.render_offer(valid_offer())
-        assert list(workspace.iterdir()) == []
+        assert calls == []
     finally:
         reset_session_vars()
 
 
-def test_replay_is_noop_and_changed_semantics_replace_single_canonical_file(monkeypatch, tmp_path):
-    monkeypatch.setattr(renderer, "WORKSPACE_ROOTS", {"nc:georg": tmp_path})
+def test_replay_and_changed_semantics_use_one_canonical_nextcloud_path(monkeypatch):
     monkeypatch.setattr(
         renderer,
         "_render_bytes",
         lambda offer: b"%PDF-1.7\n" + json.dumps(offer, sort_keys=True).encode() + b"\n%%EOF\n",
     )
+    persisted: dict[str, str] = {}
+
+    def write(_operation, arguments):
+        previous = persisted.get(arguments["path"])
+        status = "unchanged" if previous == arguments["sha256"] else ("updated" if previous else "created")
+        persisted[arguments["path"]] = arguments["sha256"]
+        return _nextcloud_write_result(arguments, status)
+
+    monkeypatch.setattr(renderer, "nextcloud_call", write)
     try:
         set_session_vars(user_id="nc:georg")
         first = renderer.render_offer(valid_offer())
@@ -194,9 +216,10 @@ def test_replay_is_noop_and_changed_semantics_replace_single_canonical_file(monk
         update = renderer.render_offer(changed)
         assert update["status"] == "updated"
         assert update["sha256"] != first["sha256"]
-        pdfs = list(tmp_path.rglob("*.pdf"))
-        assert len(pdfs) == 1
+        assert len(persisted) == 1
         assert update["path"] == "/8020/Vorgänge/2026/V-20260710-A7K3/Dokumente/Angebot-V-20260710-A7K3.pdf"
+        assert update["file_id"] == "8020"
+        assert update["link"] == "/index.php/f/8020"
         assert "nc_file_find" in update["next_step"]
     finally:
         reset_session_vars()
