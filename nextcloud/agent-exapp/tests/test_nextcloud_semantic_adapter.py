@@ -591,10 +591,30 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         method, path, kwargs = self.nc.ocs_calls[-2]
         self.assertEqual((method, path), ("POST", "/index.php/apps/mail/api/drafts"))
         self.assertEqual(kwargs["json"]["attachments"], [{"type": "cloud", "fileName": "/8020/example.txt"}])
+        self.assertTrue(kwargs["json"]["isHtml"])
+        self.assertEqual(kwargs["json"]["bodyPlain"], "Text")
+        self.assertEqual(kwargs["json"]["bodyHtml"], "<div>Text</div>")
+        self.assertEqual(kwargs["json"]["editorBody"], "<div>Text</div>")
         self.assertNotIn("send", path)
         method, path, _kwargs = self.nc.ocs_calls[-1]
         self.assertEqual((method, path), ("POST", "/index.php/apps/mail/api/drafts/move/71"))
         self.assertNotIn("send", path)
+
+    async def test_draft_html_escapes_plain_text_and_preserves_line_breaks(self):
+        await self.adapter.dispatch(
+            "nc_mail_draft",
+            {
+                "account_id": 1,
+                "subject": "Antwort",
+                "body_plain": "A & B\n<keine Tags>",
+                "to": [{"name": "Kunde", "email": "kunde@example.test"}],
+            },
+        )
+        _method, _path, kwargs = self.nc.ocs_calls[-2]
+        self.assertEqual(
+            kwargs["json"]["bodyHtml"],
+            "<div>A &amp; B<br>\n&lt;keine Tags&gt;</div>",
+        )
 
     async def test_calendar_has_no_attendee_surface_and_deck_is_fixed_to_configured_stack(self):
         await self.adapter.dispatch(

@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
+import html
 import os
 import re
 from datetime import datetime, timezone
@@ -616,6 +617,13 @@ class NextcloudSemanticAdapter:
         account_id = _optional_int(args, "account_id")
         assert account_id is not None
         body_plain = _require_type(args["body_plain"], str, "body_plain")
+        # Mail's IMAP draft reader requests numbered MIME sections.  A plain
+        # single-part message triggers a GreenMail incompatibility for that
+        # fetch shape, while Mail's normal HTML composer path produces a
+        # standards-compliant multipart/alternative message (plain + HTML).
+        # Keep the tool surface plain-text and encode it safely for that native
+        # composer path so the resulting draft remains editable in Mail.
+        body_html = "<div>" + html.escape(body_plain).replace("\n", "<br>\n") + "</div>"
         attachments: list[dict[str, str]] = []
         attachment_ids = args.get("attachment_file_ids", [])
         _require_type(attachment_ids, list, "attachment_file_ids")
@@ -632,9 +640,9 @@ class NextcloudSemanticAdapter:
             "accountId": account_id,
             "subject": _require_type(args["subject"], str, "subject"),
             "bodyPlain": body_plain,
-            "bodyHtml": None,
-            "editorBody": body_plain,
-            "isHtml": False,
+            "bodyHtml": body_html,
+            "editorBody": body_html,
+            "isHtml": True,
             "smimeSign": False,
             "smimeEncrypt": False,
             "to": self._recipients(args.get("to"), "to"),
