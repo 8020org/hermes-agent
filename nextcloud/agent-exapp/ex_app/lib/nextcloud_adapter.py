@@ -663,7 +663,22 @@ class NextcloudSemanticAdapter:
         returned_id = data["id"]
         if draft_id is not None and returned_id != draft_id:
             raise AdapterError("mail_draft_parity_error", "Mail changed the draft identifier", status_code=502)
-        return {"draft": data, "draft_id": returned_id, "created": draft_id is None, "link": "/index.php/apps/mail/"}
+        # Mail first persists composer state as a LocalMessage.  That local row
+        # is not visible in the native Drafts mailbox until Mail copies it to
+        # IMAP.  Moving a draft is still reversible and does not send it; the
+        # owner remains the only actor able to perform the external send.
+        await self.nc.ocs(
+            "POST",
+            f"/index.php/apps/mail/api/drafts/move/{returned_id}",
+            response_type="json",
+        )
+        return {
+            "draft": data,
+            "draft_id": returned_id,
+            "created": draft_id is None,
+            "synced_to_mailbox": True,
+            "link": "/index.php/apps/mail/",
+        }
 
     async def contact_upsert(self, args: dict[str, Any]) -> dict[str, Any]:
         uid = _stable_uid(args["uid"])

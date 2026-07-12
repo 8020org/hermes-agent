@@ -577,7 +577,7 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AdapterError):
             await self.adapter.dispatch("nc_file_write", {"path": "/8020/x", "content": "x"})
 
-    async def test_draft_is_version_pinned_uses_cloud_file_and_has_no_send_path(self):
+    async def test_draft_is_version_pinned_uses_cloud_file_and_syncs_without_send(self):
         result = await self.adapter.dispatch(
             "nc_mail_draft",
             {
@@ -587,9 +587,13 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(result["draft_id"], 71)
-        method, path, kwargs = self.nc.ocs_calls[-1]
+        self.assertTrue(result["synced_to_mailbox"])
+        method, path, kwargs = self.nc.ocs_calls[-2]
         self.assertEqual((method, path), ("POST", "/index.php/apps/mail/api/drafts"))
         self.assertEqual(kwargs["json"]["attachments"], [{"type": "cloud", "fileName": "/8020/example.txt"}])
+        self.assertNotIn("send", path)
+        method, path, _kwargs = self.nc.ocs_calls[-1]
+        self.assertEqual((method, path), ("POST", "/index.php/apps/mail/api/drafts/move/71"))
         self.assertNotIn("send", path)
 
     async def test_calendar_has_no_attendee_surface_and_deck_is_fixed_to_configured_stack(self):
