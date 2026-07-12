@@ -627,6 +627,14 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["files"][0]["file_id"], "42")
         self.assertEqual(result["files"][0]["path"], "/8020/example.txt")
 
+    async def test_file_find_returns_empty_for_missing_exact_path_without_listing_it(self):
+        self.nc.files.listdir = AsyncMock(side_effect=AssertionError("missing paths must not be listed"))
+        result = await self.adapter.dispatch(
+            "nc_file_find", {"path": "/8020/does-not-exist.md"}
+        )
+        self.assertEqual(result, {"files": []})
+        self.nc.files.listdir.assert_not_awaited()
+
     async def test_source_helper_checks_exact_native_id_only_in_inbox(self):
         self.nc.ocs = AsyncMock(side_effect=[
             {"id": 9, "messageId": "<stable@example.test>"},

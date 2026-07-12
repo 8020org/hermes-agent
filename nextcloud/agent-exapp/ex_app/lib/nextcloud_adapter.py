@@ -355,6 +355,8 @@ class NextcloudSemanticAdapter:
             selected = await self._file_by_path_or_none(path)
             if selected is not None and not bool(getattr(selected, "is_dir", False)):
                 return {"files": [_node(selected)]}
+            if selected is None:
+                return {"files": []}
             nodes = await self.nc.files.listdir(path, depth=1, exclude_self=True)
         return {"files": [_node(node) for node in nodes[:limit]]}
 
