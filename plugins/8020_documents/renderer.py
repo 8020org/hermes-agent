@@ -12,8 +12,6 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
 from jinja2 import Environment, StrictUndefined, select_autoescape
-from plugins.nextcloud_8020.client import call as nextcloud_call
-
 from .template import HTML_TEMPLATE, TEMPLATE_VERSION
 
 ALLOWED_ACTORS = frozenset({"nc:georg"})
@@ -35,6 +33,15 @@ _INSURER_KEYS = {"name", "claim_number"}
 _ITEM_KEYS = {"description", "quantity", "unit", "unit_net", "net"}
 _TOTAL_KEYS = {"net", "vat_rate", "vat", "gross", "currency"}
 _CENT = Decimal("0.01")
+
+
+def _nextcloud_call(operation: str, arguments: dict[str, Any]) -> str:
+    """Resolve the winning user plugin lazily after Hermes discovery."""
+    try:
+        from hermes_plugins.nextcloud_8020.client import call
+    except ImportError:  # bundled module and focused unit-test fallback
+        from plugins.nextcloud_8020.client import call
+    return call(operation, arguments)
 
 
 class OfferValidationError(ValueError):
@@ -274,7 +281,7 @@ def render_offer(raw: Any) -> dict[str, str]:
     target = _target_path(offer)
     pdf = _render_bytes(offer)
     digest = hashlib.sha256(pdf).hexdigest()
-    raw = nextcloud_call(
+    raw = _nextcloud_call(
         "nc_offer_pdf_write",
         {
             "path": target,

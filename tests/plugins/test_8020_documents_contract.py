@@ -150,7 +150,7 @@ def _nextcloud_write_result(arguments: dict, status: str = "created") -> str:
 
 def test_actor_is_only_read_from_trusted_session_environment(monkeypatch):
     monkeypatch.setattr(renderer, "_render_bytes", lambda _offer: b"%PDF-1.7\nfixture\n%%EOF\n")
-    monkeypatch.setattr(renderer, "nextcloud_call", lambda _operation, args: _nextcloud_write_result(args))
+    monkeypatch.setattr(renderer, "_nextcloud_call", lambda _operation, args: _nextcloud_write_result(args))
     try:
         set_session_vars(user_id="")
         with pytest.raises(PermissionError):
@@ -171,7 +171,7 @@ def test_actor_is_only_read_from_trusted_session_environment(monkeypatch):
 
 def test_validation_and_render_failure_never_calls_nextcloud(monkeypatch):
     calls = []
-    monkeypatch.setattr(renderer, "nextcloud_call", lambda *args: calls.append(args))
+    monkeypatch.setattr(renderer, "_nextcloud_call", lambda *args: calls.append(args))
     try:
         set_session_vars(user_id="nc:georg")
         bad = valid_offer()
@@ -202,7 +202,7 @@ def test_replay_and_changed_semantics_use_one_canonical_nextcloud_path(monkeypat
         persisted[arguments["path"]] = arguments["sha256"]
         return _nextcloud_write_result(arguments, status)
 
-    monkeypatch.setattr(renderer, "nextcloud_call", write)
+    monkeypatch.setattr(renderer, "_nextcloud_call", write)
     try:
         set_session_vars(user_id="nc:georg")
         first = renderer.render_offer(valid_offer())
