@@ -441,8 +441,35 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.body)["status"], "ignored_non_inbox")
         factory.assert_awaited_once_with("georg")
-        adapter.inbox_message_id.assert_awaited_once_with(59)
+        self.assertEqual(adapter.inbox_message_id.await_count, 4)
         forward.assert_not_awaited()
+
+    async def test_mail_event_retries_native_cache_race_before_forwarding(self):
+        message_uri = "https://georghans.de/ocs/v2.php/apps/mail/message/62"
+        payload = {
+            "message_uri": message_uri,
+            "event_reference": "nextcloud-mail:new-message:v1:"
+            + hashlib.sha256(message_uri.encode()).hexdigest(),
+        }
+        adapter = AsyncMock()
+        adapter.inbox_message_id.side_effect = [
+            AdapterError("source_not_found", "not yet", status_code=404),
+            None,
+            "<stable@example.test>",
+        ]
+        forward = AsyncMock(return_value=(202, {"status": "accepted"}))
+        with (
+            patch.dict("os.environ", {"NEXTCLOUD_URL": "https://georghans.de"}),
+            patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)),
+            patch.object(main.asyncio, "sleep", AsyncMock()),
+            patch.object(main, "_forward_source_event", forward),
+        ):
+            response = await main.mail_new_message_event(
+                make_request(payload, username="georg")
+            )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(adapter.inbox_message_id.await_count, 3)
+        forward.assert_awaited_once()
 
     async def test_files_event_rejects_forged_uid_and_unconfigured_or_wrong_owner(self):
         payload = self.files_event_payload(uid="mallory")

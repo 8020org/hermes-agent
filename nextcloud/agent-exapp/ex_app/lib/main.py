@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import hashlib
 import hmac
@@ -930,10 +931,33 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
         or not hmac.compare_digest(event_reference, expected_reference)
     ):
         return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+    native_message_id: str | None = None
+    lookup_error: Exception | None = None
     try:
         adapter = await create_actor_adapter(owner_uid)
-        native_message_id = await adapter.inbox_message_id(int(message_match.group(1)))
-    except Exception:
+    except Exception as exc:
+        lookup_error = exc
+        adapter = None
+    if adapter is not None:
+        # Mail's event is emitted at the edge of its cache transaction.  The
+        # exact message route or Inbox listing can trail that event briefly.
+        # Retry only this actor-bound read; never forward an unverified source.
+        for attempt, delay in enumerate((0.0, 0.25, 0.5, 1.0)):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                native_message_id = await adapter.inbox_message_id(
+                    int(message_match.group(1))
+                )
+                lookup_error = None
+            except Exception as exc:
+                lookup_error = exc
+                native_message_id = None
+            if native_message_id is not None:
+                break
+            if attempt == 3:
+                break
+    if lookup_error is not None:
         return JSONResponse(
             {"accepted": False, "status": "source_lookup_failed"}, status_code=503
         )
