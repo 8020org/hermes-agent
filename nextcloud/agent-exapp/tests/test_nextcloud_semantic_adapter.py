@@ -219,7 +219,11 @@ class FakeNC:
         if path.endswith("/messages"):
             return [{"databaseId": 9, "messageId": "<stable@example.test>"}]
         if path.startswith("/ocs/v2.php/apps/mail/message/"):
-            return {"databaseId": 9, "subject": "Fixture"}
+            return {
+                "databaseId": 9,
+                "messageId": "<stable@example.test>",
+                "subject": "Fixture",
+            }
         if path.startswith("/index.php/apps/mail/api/drafts"):
             if path == "/index.php/apps/mail/api/drafts":
                 self.draft_payload = kwargs["json"]
@@ -385,7 +389,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(missing.status_code, 401)
         forward = AsyncMock(return_value=(202, {"status": "accepted"}))
         adapter = AsyncMock()
-        adapter.is_inbox_message.return_value = True
+        adapter.inbox_message_id.return_value = "<stable@example.test>"
         with (
             patch.dict("os.environ", {"NEXTCLOUD_URL": "https://georghans.de"}),
             patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)) as factory,
@@ -398,7 +402,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accepted.status_code, 202)
         self.assertTrue(body["accepted"])
         factory.assert_awaited_once_with("georg")
-        adapter.is_inbox_message.assert_awaited_once_with(42)
+        adapter.inbox_message_id.assert_awaited_once_with(42)
         forward.assert_awaited_once_with(
             event_type="mail",
             source={
@@ -406,7 +410,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
                 "message_uri": message_uri,
                 "event_reference": payload["event_reference"],
             },
-            delivery_id=payload["event_reference"],
+            delivery_id=main._mail_delivery_id("<stable@example.test>"),
         )
 
         invalid = dict(payload, event_reference=payload["event_reference"][:-1] + "0")
@@ -424,7 +428,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
             + hashlib.sha256(message_uri.encode()).hexdigest(),
         }
         adapter = AsyncMock()
-        adapter.is_inbox_message.return_value = False
+        adapter.inbox_message_id.return_value = None
         forward = AsyncMock()
         with (
             patch.dict("os.environ", {"NEXTCLOUD_URL": "https://georghans.de"}),
@@ -437,7 +441,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.body)["status"], "ignored_non_inbox")
         factory.assert_awaited_once_with("georg")
-        adapter.is_inbox_message.assert_awaited_once_with(59)
+        adapter.inbox_message_id.assert_awaited_once_with(59)
         forward.assert_not_awaited()
 
     async def test_files_event_rejects_forged_uid_and_unconfigured_or_wrong_owner(self):
@@ -598,7 +602,7 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_source_helper_checks_exact_native_id_only_in_inbox(self):
         self.nc.ocs = AsyncMock(side_effect=[
-            {"id": 9},
+            {"id": 9, "messageId": "<stable@example.test>"},
             [{"id": 1}],
             [
                 {"databaseId": 2, "specialRole": "drafts", "specialUse": ["drafts"]},
@@ -607,19 +611,21 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
             ],
             [{"databaseId": 9}, {"databaseId": 8}],
         ])
-        self.assertTrue(await self.adapter.is_inbox_message(9))
+        self.assertEqual(
+            await self.adapter.inbox_message_id(9), "<stable@example.test>"
+        )
         self.assertEqual(
             self.nc.ocs.await_args_list[-1].args,
             ("GET", "/ocs/v2.php/apps/mail/ocs/mailboxes/1/messages"),
         )
 
         self.nc.ocs = AsyncMock(side_effect=[
-            {"id": 59},
+            {"id": 59, "messageId": "<sent@example.test>"},
             [{"id": 1}],
             [{"databaseId": 1, "specialRole": "inbox", "specialUse": ["inbox"]}],
             [{"databaseId": 58}],
         ])
-        self.assertFalse(await self.adapter.is_inbox_message(59))
+        self.assertIsNone(await self.adapter.inbox_message_id(59))
 
     async def test_file_read_honors_max_bytes_and_file_write_is_conditional(self):
         read = await self.adapter.dispatch("nc_file_read", {"file_id": "42", "max_bytes": 3})

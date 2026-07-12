@@ -263,6 +263,12 @@ def _source_webhook_url() -> str:
     ).strip()
 
 
+def _mail_delivery_id(message_id: str) -> str:
+    return "nextcloud-mail:message-id:v1:" + hashlib.sha256(
+        message_id.encode("utf-8")
+    ).hexdigest()
+
+
 async def _forward_source_event(
     *, event_type: str, source: dict[str, str], delivery_id: str
 ) -> tuple[int, dict[str, Any]]:
@@ -926,12 +932,12 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
         return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
     try:
         adapter = await create_actor_adapter(owner_uid)
-        is_inbox = await adapter.is_inbox_message(int(message_match.group(1)))
+        native_message_id = await adapter.inbox_message_id(int(message_match.group(1)))
     except Exception:
         return JSONResponse(
             {"accepted": False, "status": "source_lookup_failed"}, status_code=503
         )
-    if not is_inbox:
+    if native_message_id is None:
         return JSONResponse(
             {"accepted": False, "status": "ignored_non_inbox"}, status_code=200
         )
@@ -942,7 +948,9 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
     }
     try:
         upstream_status, upstream = await _forward_source_event(
-            event_type="mail", source=source, delivery_id=event_reference
+            event_type="mail",
+            source=source,
+            delivery_id=_mail_delivery_id(native_message_id),
         )
     except Exception:
         return JSONResponse(
@@ -959,7 +967,7 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
         {
             "accepted": True,
             "status": "duplicate" if duplicate else "accepted",
-            "delivery_id": event_reference,
+            "delivery_id": _mail_delivery_id(native_message_id),
         },
         status_code=200 if duplicate else 202,
     )

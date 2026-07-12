@@ -607,7 +607,7 @@ class NextcloudSemanticAdapter:
             )
         return result
 
-    async def is_inbox_message(self, message_id: int) -> bool:
+    async def inbox_message_id(self, message_id: int) -> str | None:
         """Verify that an exact native Mail database row belongs to Inbox.
 
         This is an ExApp source-authentication helper, deliberately absent from
@@ -626,6 +626,16 @@ class NextcloudSemanticAdapter:
         if not isinstance(message, dict) or message.get("id", message.get("databaseId")) != message_id:
             raise AdapterError(
                 "source_not_found", "The native Mail message is unavailable", status_code=404
+            )
+        stable_message_id = message.get("messageId")
+        if (
+            not isinstance(stable_message_id, str)
+            or not stable_message_id.strip()
+            or len(stable_message_id) > 998
+            or any(ord(char) < 32 for char in stable_message_id)
+        ):
+            raise AdapterError(
+                "source_lookup_failed", "Mail did not expose a stable Message-ID", status_code=502
             )
 
         accounts = await self.nc.ocs("GET", "/ocs/v2.php/apps/mail/account/list")
@@ -673,12 +683,12 @@ class NextcloudSemanticAdapter:
                     isinstance(item, dict) and item.get("databaseId") == message_id
                     for item in messages
                 ):
-                    return True
+                    return stable_message_id
         if inbox_count == 0:
             raise AdapterError(
                 "source_lookup_failed", "Mail did not expose a native Inbox", status_code=502
             )
-        return False
+        return None
 
     async def mail_attachment_save(self, args: dict[str, Any]) -> dict[str, Any]:
         message_ref = _require_type(args["message_ref"], str, "message_ref")
