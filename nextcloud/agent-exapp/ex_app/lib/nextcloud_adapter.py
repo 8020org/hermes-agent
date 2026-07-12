@@ -1031,6 +1031,47 @@ class NextcloudSemanticAdapter:
         calendar = args.get("calendar", DEFAULT_CALENDAR)
         if calendar != DEFAULT_CALENDAR:
             raise AdapterError("collection_scope_denied", "Only the configured personal calendar is allowed", status_code=403)
+        path = f"calendars/{self.actor_uid}/{DEFAULT_CALENDAR}/{uid}.ics"
+        # A stable UID is the operation's replay key.  If the canonical native
+        # resource already exists and the caller did not present an ETag, keep
+        # it exactly as the owner last edited it instead of overwriting it or
+        # turning a harmless replay into a 412.  Explicit ETag updates retain
+        # the normal optimistic-concurrency semantics below.
+        if "if_match" not in args:
+            self.nc._session.init_adapter_dav()
+            existing = await self.nc._session.adapter_dav.request(
+                "GET",
+                quote(path, safe="/"),
+                headers={"Accept": "text/calendar"},
+                allow_redirects=False,
+            )
+            if existing.status_code == 200:
+                content = getattr(existing, "content", b"")
+                if isinstance(content, str):
+                    content = content.encode("utf-8")
+                expected_uid = f"UID:{uid}".encode("utf-8")
+                if expected_uid not in bytes(content).replace(b"\r\n ", b""):
+                    raise AdapterError(
+                        "stable_identity_conflict",
+                        "The canonical calendar resource has a different UID",
+                        status_code=409,
+                    )
+                return {
+                    "uid": uid,
+                    "etag": existing.headers.get("etag", ""),
+                    "created": False,
+                    "preserved_owner_version": True,
+                    "link": f"/index.php/apps/calendar/object/{quote(uid, safe='')}",
+                }
+            if existing.status_code != 404:
+                if existing.status_code in {401, 403}:
+                    raise AdapterError(
+                        "permission_denied", "Nextcloud denied this operation", status_code=403
+                    )
+                raise AdapterError(
+                    "nextcloud_error", "Nextcloud rejected the operation", status_code=502
+                )
+
         starts_at = _parse_datetime(args["start"], "start")
         ends_at = _parse_datetime(args["end"], "end")
         if ends_at <= starts_at:
@@ -1059,7 +1100,6 @@ class NextcloudSemanticAdapter:
         headers = {"Content-Type": "text/calendar; charset=utf-8"}
         created = "if_match" not in args
         headers["If-None-Match" if created else "If-Match"] = "*" if created else _etag(args["if_match"])
-        path = f"calendars/{self.actor_uid}/{DEFAULT_CALENDAR}/{uid}.ics"
         response = await self._dav_request("PUT", path, content="\r\n".join(lines), headers=headers)
         return {
             "uid": uid,

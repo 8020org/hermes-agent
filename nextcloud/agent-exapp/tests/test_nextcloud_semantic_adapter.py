@@ -124,10 +124,11 @@ class FakeApps:
 
 
 class DavResponse:
-    def __init__(self, status_code=201, etag='"new-etag"', payload=None):
+    def __init__(self, status_code=201, etag='"new-etag"', payload=None, content=b""):
         self.status_code = status_code
         self.headers = {"etag": etag}
         self.payload = payload
+        self.content = content
 
     def json(self):
         if self.payload is None:
@@ -142,6 +143,8 @@ class FakeDav:
 
     async def request(self, method, path, **kwargs):
         self.calls.append((method, path, kwargs))
+        if method == "GET" and path.startswith("calendars/"):
+            return DavResponse(404)
         return self.response
 
 
@@ -822,6 +825,30 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         method, path, _kwargs = self.nc.ocs_calls[-1]
         self.assertEqual(method, "POST")
         self.assertIn("/boards/2/stacks/7/cards", path)
+
+    async def test_calendar_replay_preserves_existing_owner_version(self):
+        existing = (
+            b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n"
+            b"UID:followup-1\r\nSUMMARY:Owner edit\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+
+        async def existing_calendar(method, path, **kwargs):
+            self.nc._session.adapter_dav.calls.append((method, path, kwargs))
+            return DavResponse(200, etag='"owner-etag"', content=existing)
+
+        self.nc._session.adapter_dav.request = existing_calendar
+        result = await self.adapter.dispatch(
+            "nc_calendar_upsert",
+            {
+                "uid": "followup-1", "summary": "Generated follow-up",
+                "start": "2026-07-12T10:00:00+00:00",
+                "end": "2026-07-12T10:30:00+00:00",
+            },
+        )
+        self.assertFalse(result["created"])
+        self.assertTrue(result["preserved_owner_version"])
+        self.assertEqual(result["etag"], '"owner-etag"')
+        self.assertEqual(len(self.nc._session.adapter_dav.calls), 1)
 
     async def test_notification_accepts_only_local_native_target(self):
         result = await self.adapter.dispatch(
