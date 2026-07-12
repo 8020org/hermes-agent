@@ -635,6 +635,97 @@ class NextcloudSemanticAdapter:
         capabilities = await self.capabilities({})
         return capabilities["capabilities"]["mail"]["version"]
 
+    async def _drafts_mailbox_id(self, account_id: int) -> int:
+        mailboxes = await self.nc.ocs(
+            "GET",
+            "/ocs/v2.php/apps/mail/ocs/mailboxes",
+            params={"accountId": account_id},
+        )
+        candidates = [] if not isinstance(mailboxes, list) else [
+            item for item in mailboxes
+            if isinstance(item, dict)
+            and isinstance(item.get("databaseId"), int)
+            and "drafts" in {
+                str(value).lower()
+                for value in (
+                    item.get("specialRole"),
+                    *(item.get("specialUse") or []),
+                )
+                if value
+            }
+        ]
+        if len(candidates) != 1:
+            raise AdapterError(
+                "mail_draft_parity_error",
+                "Mail did not expose exactly one native Drafts mailbox",
+                status_code=502,
+            )
+        return candidates[0]["databaseId"]
+
+    async def _sync_mailbox(self, mailbox_id: int) -> list[dict[str, Any]]:
+        self.nc._session.init_adapter()
+        response = await self.nc._session.adapter.request(
+            "POST",
+            f"/index.php/apps/mail/api/mailboxes/{mailbox_id}/sync",
+            json={},
+            headers={"OCS-APIRequest": "true", "Accept": "application/json"},
+            allow_redirects=False,
+        )
+        if response.status_code != 200:
+            raise AdapterError(
+                "mail_draft_parity_error",
+                "Mail could not synchronize the native Drafts mailbox",
+                status_code=502,
+            )
+        try:
+            payload = response.json()
+        except (TypeError, ValueError) as exc:
+            raise AdapterError(
+                "mail_draft_parity_error",
+                "Mail returned an incompatible Drafts sync response",
+                status_code=502,
+            ) from exc
+        messages = payload.get("newMessages") if isinstance(payload, dict) else None
+        return messages if isinstance(messages, list) else []
+
+    @staticmethod
+    def _matching_native_drafts(
+        messages: list[Any],
+        *,
+        subject: str,
+        recipients: list[dict[str, str]],
+        attachment_names: set[str],
+        updated_at: int,
+    ) -> list[dict[str, Any]]:
+        expected_recipients = {item["email"].lower() for item in recipients}
+        matches = []
+        for message in messages:
+            if not isinstance(message, dict) or not isinstance(message.get("databaseId"), int):
+                continue
+            actual_recipients = {
+                str(item.get("email", "")).lower()
+                for item in (message.get("to") or [])
+                if isinstance(item, dict)
+            }
+            actual_attachments = {
+                str(item.get("fileName", ""))
+                for item in (message.get("attachments") or [])
+                if isinstance(item, dict)
+            }
+            flags = message.get("flags") or {}
+            date_int = message.get("dateInt")
+            if (
+                message.get("subject") == subject
+                and actual_recipients == expected_recipients
+                and actual_attachments == attachment_names
+                and isinstance(flags, dict)
+                and flags.get("draft") is True
+                and isinstance(date_int, int)
+                and abs(date_int - updated_at) <= 5
+            ):
+                matches.append(message)
+        return matches
+
     async def mail_draft(self, args: dict[str, Any]) -> dict[str, Any]:
         version = await self._mail_version()
         if version != MAIL_DRAFT_VERSION:
@@ -655,6 +746,7 @@ class NextcloudSemanticAdapter:
         # composer path so the resulting draft remains editable in Mail.
         body_html = "<div>" + html.escape(body_plain).replace("\n", "<br>\n") + "</div>"
         attachments: list[dict[str, str]] = []
+        attachment_names: set[str] = set()
         attachment_ids = args.get("attachment_file_ids", [])
         _require_type(attachment_ids, list, "attachment_file_ids")
         if len(attachment_ids) > 10:
@@ -665,7 +757,9 @@ class NextcloudSemanticAdapter:
             node = await self.nc.files.by_id(file_id)
             if node is None or bool(getattr(node, "is_dir", False)):
                 raise AdapterError("invalid_attachment", "The Nextcloud attachment file was not found", status_code=404)
-            attachments.append({"type": "cloud", "fileName": _safe_path(getattr(node, "user_path", ""), "attachment_path")})
+            attachment_path = _safe_path(getattr(node, "user_path", ""), "attachment_path")
+            attachments.append({"type": "cloud", "fileName": attachment_path})
+            attachment_names.add(attachment_path.rsplit("/", 1)[-1])
         payload: dict[str, Any] = {
             "accountId": account_id,
             "subject": _require_type(args["subject"], str, "subject"),
@@ -689,18 +783,19 @@ class NextcloudSemanticAdapter:
         if payload["inReplyToMessageId"] is not None:
             _require_type(payload["inReplyToMessageId"], str, "in_reply_to_message_id")
         draft_id = _optional_int(args, "draft_id")
-        if draft_id is None:
-            method, path = "POST", "/index.php/apps/mail/api/drafts"
-        else:
-            method, path = "PUT", f"/index.php/apps/mail/api/drafts/{draft_id}"
-            payload["failed"] = False
+        drafts_mailbox_id = await self._drafts_mailbox_id(account_id)
+        method, path = "POST", "/index.php/apps/mail/api/drafts"
+        if draft_id is not None:
+            # Mail's create route accepts the previous native IMAP message ID
+            # as ``draftId`` and replaces it through DraftMessageCreatedEvent.
+            # The local composer row returned below is deleted after the move,
+            # so exposing it as the durable draft identifier would be stale.
+            payload["draftId"] = draft_id
         response = await self.nc.ocs(method, path, json=payload, response_type="json")
         data = _response_data(response)
         if not isinstance(data, dict) or not isinstance(data.get("id"), int):
             raise AdapterError("mail_draft_parity_error", "Mail returned an incompatible draft response", status_code=502)
         returned_id = data["id"]
-        if draft_id is not None and returned_id != draft_id:
-            raise AdapterError("mail_draft_parity_error", "Mail changed the draft identifier", status_code=502)
         # Mail first persists composer state as a LocalMessage.  That local row
         # is not visible in the native Drafts mailbox until Mail copies it to
         # IMAP.  Moving a draft is still reversible and does not send it; the
@@ -710,12 +805,41 @@ class NextcloudSemanticAdapter:
             f"/index.php/apps/mail/api/drafts/move/{returned_id}",
             response_type="json",
         )
+        synchronized = await self._sync_mailbox(drafts_mailbox_id)
+        matches = self._matching_native_drafts(
+            synchronized,
+            subject=payload["subject"],
+            recipients=payload["to"],
+            attachment_names=attachment_names,
+            updated_at=int(data.get("updatedAt", 0)),
+        )
+        if len(matches) != 1:
+            cached = await self.nc.ocs(
+                "GET",
+                f"/ocs/v2.php/apps/mail/ocs/mailboxes/{drafts_mailbox_id}/messages",
+                params={"limit": 100, "view": "singleton"},
+            )
+            matches = self._matching_native_drafts(
+                cached if isinstance(cached, list) else [],
+                subject=payload["subject"],
+                recipients=payload["to"],
+                attachment_names=attachment_names,
+                updated_at=int(data.get("updatedAt", 0)),
+            )
+        if len(matches) != 1:
+            raise AdapterError(
+                "mail_draft_parity_error",
+                "Mail did not materialize exactly one verifiable native draft",
+                status_code=502,
+            )
+        native_draft = matches[0]
         return {
-            "draft": data,
-            "draft_id": returned_id,
+            "draft": native_draft,
+            "draft_id": native_draft["databaseId"],
+            "local_draft_id": returned_id,
             "created": draft_id is None,
             "synced_to_mailbox": True,
-            "link": "/index.php/apps/mail/",
+            "link": f"/index.php/apps/mail/box/{drafts_mailbox_id}",
         }
 
     async def contact_upsert(self, args: dict[str, Any]) -> dict[str, Any]:

@@ -123,9 +123,15 @@ class FakeApps:
 
 
 class DavResponse:
-    def __init__(self, status_code=201, etag='"new-etag"'):
+    def __init__(self, status_code=201, etag='"new-etag"', payload=None):
         self.status_code = status_code
         self.headers = {"etag": etag}
+        self.payload = payload
+
+    def json(self):
+        if self.payload is None:
+            raise ValueError("response has no JSON payload")
+        return self.payload
 
 
 class FakeDav:
@@ -159,6 +165,20 @@ class FakeSession:
 
     async def request(self, method, path, **kwargs):
         self.calls.append((method, path, kwargs))
+        if method == "POST" and "/api/mailboxes/" in path and path.endswith("/sync"):
+            payload = self._owner.draft_payload
+            attachments = [
+                {"id": str(index), "fileName": item["fileName"].rsplit("/", 1)[-1]}
+                for index, item in enumerate(payload.get("attachments", []), start=1)
+            ]
+            return DavResponse(200, payload={"newMessages": [{
+                "databaseId": 72,
+                "dateInt": self._owner.draft_updated_at,
+                "subject": payload["subject"],
+                "to": payload["to"],
+                "flags": {"draft": True, "hasAttachments": bool(attachments)},
+                "attachments": attachments,
+            }]})
         if method == "POST" and "/api/messages/" in path and "/attachment/" in path:
             target = kwargs["json"]["targetPath"] + "/VIN-Anna-Becker.png"
             self._owner.files.nodes[target] = Node(path=target, file_id="99", content=b"png")
@@ -183,17 +203,27 @@ class FakeNC:
         self._session._owner = self
         self.ocs_calls = []
         self.draft_id = 71
+        self.draft_updated_at = 1234567890
+        self.draft_payload = {}
 
     async def ocs(self, method, path, **kwargs):
         self.ocs_calls.append((method, path, kwargs))
         if path == "/ocs/v2.php/apps/mail/account/list":
             return [{"id": 1}]
+        if path == "/ocs/v2.php/apps/mail/ocs/mailboxes":
+            return [{"databaseId": 2, "specialRole": "drafts", "specialUse": ["drafts"]}]
         if path.endswith("/messages"):
             return [{"databaseId": 9, "messageId": "<stable@example.test>"}]
         if path.startswith("/ocs/v2.php/apps/mail/message/"):
             return {"databaseId": 9, "subject": "Fixture"}
         if path.startswith("/index.php/apps/mail/api/drafts"):
-            return {"status": "success", "data": {"id": self.draft_id, "type": "draft"}}
+            if path == "/index.php/apps/mail/api/drafts":
+                self.draft_payload = kwargs["json"]
+            return {"status": "success", "data": {
+                "id": self.draft_id,
+                "type": "draft",
+                "updatedAt": self.draft_updated_at,
+            }}
         if "/apps/deck/api/" in path:
             return {"id": 88, "title": "Card"}
         return []
@@ -625,9 +655,13 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
                 "attachment_file_ids": ["42"],
             },
         )
-        self.assertEqual(result["draft_id"], 71)
+        self.assertEqual(result["draft_id"], 72)
+        self.assertEqual(result["local_draft_id"], 71)
         self.assertTrue(result["synced_to_mailbox"])
-        method, path, kwargs = self.nc.ocs_calls[-2]
+        method, path, kwargs = next(
+            call for call in self.nc.ocs_calls
+            if call[1] == "/index.php/apps/mail/api/drafts"
+        )
         self.assertEqual((method, path), ("POST", "/index.php/apps/mail/api/drafts"))
         self.assertEqual(kwargs["json"]["attachments"], [{"type": "cloud", "fileName": "/8020/example.txt"}])
         self.assertTrue(kwargs["json"]["isHtml"])
@@ -635,9 +669,31 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["json"]["bodyHtml"], "<div>Text</div>")
         self.assertEqual(kwargs["json"]["editorBody"], "<div>Text</div>")
         self.assertNotIn("send", path)
-        method, path, _kwargs = self.nc.ocs_calls[-1]
+        method, path, _kwargs = next(
+            call for call in self.nc.ocs_calls
+            if call[1] == "/index.php/apps/mail/api/drafts/move/71"
+        )
         self.assertEqual((method, path), ("POST", "/index.php/apps/mail/api/drafts/move/71"))
         self.assertNotIn("send", path)
+
+    async def test_draft_update_uses_previous_native_message_id(self):
+        result = await self.adapter.dispatch(
+            "nc_mail_draft",
+            {
+                "draft_id": 70,
+                "account_id": 1,
+                "subject": "Antwort",
+                "body_plain": "Aktualisiert",
+                "to": [{"name": "Kunde", "email": "kunde@example.test"}],
+            },
+        )
+        self.assertFalse(result["created"])
+        method, path, kwargs = next(
+            call for call in self.nc.ocs_calls
+            if call[1] == "/index.php/apps/mail/api/drafts"
+        )
+        self.assertEqual(method, "POST")
+        self.assertEqual(kwargs["json"]["draftId"], 70)
 
     async def test_draft_html_escapes_plain_text_and_preserves_line_breaks(self):
         await self.adapter.dispatch(
@@ -649,7 +705,10 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
                 "to": [{"name": "Kunde", "email": "kunde@example.test"}],
             },
         )
-        _method, _path, kwargs = self.nc.ocs_calls[-2]
+        _method, _path, kwargs = next(
+            call for call in self.nc.ocs_calls
+            if call[1] == "/index.php/apps/mail/api/drafts"
+        )
         self.assertEqual(
             kwargs["json"]["bodyHtml"],
             "<div>A &amp; B<br>\n&lt;keine Tags&gt;</div>",
