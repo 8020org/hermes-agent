@@ -204,8 +204,12 @@ async def _lifespan(app: "FastAPI"):
         )
         cron_thread.start()
 
-    # Reap idle/dead keep-alive PTY sessions in the background (30-min TTL).
-    pty_reaper_task = asyncio.create_task(run_reaper(PTY_REGISTRY))
+    # Reap idle/dead keep-alive PTY sessions in the background. Deployments
+    # with tight memory can shorten the reconnect window without changing the
+    # dashboard's default 30-minute behavior.
+    pty_reaper_task = asyncio.create_task(
+        run_reaper(PTY_REGISTRY, interval=_PTY_REAPER_INTERVAL_S)
+    )
 
     try:
         yield
@@ -14265,12 +14269,27 @@ else:
 _RESIZE_RE = re.compile(rb"\x1b\[RESIZE:(\d+);(\d+)\]")
 _PTY_READ_CHUNK_TIMEOUT = 0.2
 
+
+def _positive_env_seconds(name: str, default: float, minimum: float) -> float:
+    try:
+        return max(minimum, float(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+_PTY_KEEPALIVE_TTL_S = _positive_env_seconds(
+    "HERMES_DASHBOARD_PTY_TTL_SECONDS", 30 * 60, 10.0
+)
+_PTY_REAPER_INTERVAL_S = _positive_env_seconds(
+    "HERMES_DASHBOARD_PTY_REAPER_INTERVAL_SECONDS", 60.0, 1.0
+)
+
 # Keep-alive PTY sessions: a terminal connecting with ``?attach=<token>`` is
 # bound to a process that survives disconnect/refresh and is reattachable.
 from hermes_cli.pty_session import PtySessionRegistry, RegistryFull, run_reaper  # noqa: E402
 
 PTY_REGISTRY = PtySessionRegistry(
-    ttl=30 * 60,
+    ttl=_PTY_KEEPALIVE_TTL_S,
     max_sessions=16,
     buffer_cap=1 * 1024 * 1024,
     read_timeout=_PTY_READ_CHUNK_TIMEOUT,

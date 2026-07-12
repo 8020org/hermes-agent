@@ -3,6 +3,7 @@ FROM ${BASE_IMAGE}
 
 USER root
 COPY --chown=root:root --chmod=a+rX,go-w tui_gateway /opt/hermes/tui_gateway
+COPY --chown=root:root --chmod=a+rX,go-w hermes_cli /opt/hermes/hermes_cli
 
 ARG HERMES_GIT_SHA
 ARG HERMES_UPSTREAM_SHA
