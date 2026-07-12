@@ -141,6 +141,7 @@ class FakeDav:
 class FakeSession:
     def __init__(self):
         self.adapter_dav = FakeDav()
+        self.adapter = self
         self.calls = []
 
     @property
@@ -151,6 +152,9 @@ class FakeSession:
         return current_user()
 
     def init_adapter_dav(self):
+        return None
+
+    def init_adapter(self):
         return None
 
     async def request(self, method, path, **kwargs):

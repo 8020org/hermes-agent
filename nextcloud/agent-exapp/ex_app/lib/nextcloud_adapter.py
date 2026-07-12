@@ -585,7 +585,8 @@ class NextcloudSemanticAdapter:
             f"/index.php/apps/mail/api/messages/{match.group(1)}/attachment/"
             f"{quote(attachment_id, safe='')}"
         )
-        response = await self.nc._session.request(
+        self.nc._session.init_adapter()
+        response = await self.nc._session.adapter.request(
             "POST",
             save_path,
             json={"targetPath": target_directory},
