@@ -568,8 +568,19 @@ class NextcloudSemanticAdapter:
                 raise AdapterError("invalid_target", "the attachment target is a directory", status_code=409)
             return {"file": await self._attachment_file(existing), "created": False}
         directory = await self._file_by_path_or_none(target_directory)
+        if directory is None:
+            user = await self.nc._session.user
+            # Attachment-save is the only semantic operation allowed to
+            # materialize this closed, canonical case collection. Requiring a
+            # separate mkdir tool would widen the model surface solely for an
+            # implementation detail of this operation.
+            await self._ensure_parent_directories(
+                target_directory + "/.attachment-target",
+                user,
+            )
+            directory = await self._file_by_path_or_none(target_directory)
         if directory is None or not bool(getattr(directory, "is_dir", False)):
-            raise AdapterError("invalid_target", "the case document directory does not exist", status_code=404)
+            raise AdapterError("invalid_target", "the case document directory is unavailable", status_code=404)
         await self.nc.ocs(
             "POST",
             f"/index.php/apps/mail/api/messages/{match.group(1)}/attachment/{quote(attachment_id, safe='')}",

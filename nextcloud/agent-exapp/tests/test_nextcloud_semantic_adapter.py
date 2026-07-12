@@ -571,6 +571,32 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["file"]["file_id"], "99")
         self.assertRegex(saved["file"]["sha256"], r"^[0-9a-f]{64}$")
 
+    async def test_mail_attachment_save_materializes_only_canonical_document_folder(self):
+        target_directory = "/8020/Vorgänge/2026/V-20260710-A7K3/Dokumente"
+        self.nc.files.nodes.pop(target_directory)
+
+        async def create_parents(path, user):
+            self.assertEqual(path, target_directory + "/.attachment-target")
+            self.assertEqual(user, "georg")
+            self.nc.files.nodes[target_directory] = Node(
+                path=target_directory,
+                file_id="17",
+                is_dir=True,
+            )
+
+        self.adapter._ensure_parent_directories = AsyncMock(side_effect=create_parents)
+        saved = await self.adapter.dispatch(
+            "nc_mail_attachment_save",
+            {
+                "message_ref": "mail:9",
+                "attachment_id": "1.2",
+                "target_directory": target_directory,
+                "filename": "VIN-Anna-Becker.png",
+            },
+        )
+        self.assertTrue(saved["created"])
+        self.adapter._ensure_parent_directories.assert_awaited_once()
+
     async def test_unknown_file_write_fields_and_unconditional_write_fail_closed(self):
         with self.assertRaises(AdapterError):
             await self.adapter.dispatch("nc_file_write", {"path": "/8020/x", "content": "x", "url": "https://evil"})

@@ -90,11 +90,11 @@ NC_MAIL_GET = _schema(
 
 NC_MAIL_ATTACHMENT_SAVE = _schema(
     "nc_mail_attachment_save",
-    "Save one Mail attachment through Nextcloud Mail into an existing canonical case document folder.",
+    "Save one Mail attachment through Nextcloud Mail into its canonical case document folder.",
     {
         "message_ref": {"type": "string", "description": "Stable Mail message reference returned by nc_mail_find."},
         "attachment_id": {"type": "string", "description": "Attachment identifier returned by nc_mail_get."},
-        "target_directory": {"type": "string", "description": "Existing /8020/Vorgänge/.../Dokumente directory."},
+        "target_directory": {"type": "string", "description": "Canonical /8020/Vorgänge/.../Dokumente directory."},
         "filename": {"type": "string", "description": "Expected attachment filename without path separators."},
     },
     ["message_ref", "attachment_id", "target_directory", "filename"],
