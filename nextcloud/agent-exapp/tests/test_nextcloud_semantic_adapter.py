@@ -410,7 +410,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
                 "message_uri": message_uri,
                 "event_reference": payload["event_reference"],
             },
-            delivery_id=main._mail_delivery_id("<stable@example.test>"),
+            delivery_id=main._mail_delivery_id(42),
         )
 
         invalid = dict(payload, event_reference=payload["event_reference"][:-1] + "0")

@@ -264,10 +264,10 @@ def _source_webhook_url() -> str:
     ).strip()
 
 
-def _mail_delivery_id(message_id: str) -> str:
-    return "nextcloud-mail:message-id:v1:" + hashlib.sha256(
-        message_id.encode("utf-8")
-    ).hexdigest()
+def _mail_delivery_id(database_id: int) -> str:
+    if isinstance(database_id, bool) or not isinstance(database_id, int) or database_id < 1:
+        raise ValueError("database_id must be a positive integer")
+    return f"nextcloud-mail:database-id:v1:{database_id}"
 
 
 async def _forward_source_event(
@@ -934,6 +934,7 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
     native_message_id: str | None = None
     lookup_error: Exception | None = None
     try:
+        database_id = int(message_match.group(1))
         adapter = await create_actor_adapter(owner_uid)
     except Exception as exc:
         lookup_error = exc
@@ -947,7 +948,7 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
                 await asyncio.sleep(delay)
             try:
                 native_message_id = await adapter.inbox_message_id(
-                    int(message_match.group(1))
+                    database_id
                 )
                 lookup_error = None
             except Exception as exc:
@@ -974,7 +975,7 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
         upstream_status, upstream = await _forward_source_event(
             event_type="mail",
             source=source,
-            delivery_id=_mail_delivery_id(native_message_id),
+            delivery_id=_mail_delivery_id(database_id),
         )
     except Exception:
         return JSONResponse(
@@ -991,7 +992,7 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
         {
             "accepted": True,
             "status": "duplicate" if duplicate else "accepted",
-            "delivery_id": _mail_delivery_id(native_message_id),
+            "delivery_id": _mail_delivery_id(database_id),
         },
         status_code=200 if duplicate else 202,
     )
