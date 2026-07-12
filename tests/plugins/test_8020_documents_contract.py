@@ -231,6 +231,11 @@ def test_external_and_filesystem_resource_fetch_is_denied():
             renderer._deny_external_fetch(address)
 
 
+def test_offer_template_context_loads_only_bundled_logo():
+    context = renderer._template_context(renderer.validate_offer(valid_offer()))
+    assert context["logo_data_uri"].startswith("data:image/svg+xml;base64,")
+
+
 def test_scan_extraction_exposes_private_page_images_for_native_vision(monkeypatch, tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
