@@ -24,7 +24,7 @@
         <docker-install>
             <registry>localhost</registry>
             <image>8020-agent-backend</image>
-            <image-tag>97116e48b3b46c09f9a74a4765a8ff2f1adf31f0</image-tag>
+            <image-tag>5a90defa06a447008ef1ee406a389993dad0c114</image-tag>
         </docker-install>
         <environment-variables>
             <variable>
