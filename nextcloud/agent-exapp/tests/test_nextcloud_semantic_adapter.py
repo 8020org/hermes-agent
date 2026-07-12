@@ -348,6 +348,22 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         factory.assert_awaited_once_with("georg")
         adapter.dispatch.assert_awaited_once_with("nc_file_find", {"path": "/8020"})
+        adapter.close.assert_awaited_once_with()
+
+    async def test_authenticated_route_closes_adapter_after_operation_error(self):
+        adapter = AsyncMock()
+        adapter.dispatch.side_effect = RuntimeError("upstream failed")
+        request = make_request(
+            {"path": "/8020"},
+            headers={"authorization": "Bearer secret", "x-hermes-actor-id": "nc:georg"},
+        )
+        with (
+            patch.object(main, "_nextcloud_internal_token", return_value="secret"),
+            patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)),
+        ):
+            response = await main.internal_nextcloud("nc_file_find", request)
+        self.assertEqual(response.status_code, 502)
+        adapter.close.assert_awaited_once_with()
 
     async def test_capabilities_are_exact_booleans_and_use_server_probe_actor(self):
         adapter = AsyncMock()
@@ -377,6 +393,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["capabilities"]["mail_read"], True)
         self.assertEqual(payload["capabilities"]["contacts"], False)
         self.assertIs(type(payload["capabilities"]["files"]), bool)
+        adapter.close.assert_awaited_once_with()
 
     async def test_mail_event_requires_appapi_actor_and_forwards_only_normalized_source(self):
         message_uri = "https://georghans.de/ocs/v2.php/apps/mail/message/42"
@@ -618,6 +635,14 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.nc = FakeNC()
         self.adapter = NextcloudSemanticAdapter(self.nc, "georg")
+
+    async def test_close_releases_both_nc_py_api_http_pools(self):
+        app = Mock()
+        app._session = Mock(adapter=AsyncMock(), adapter_dav=AsyncMock())
+        adapter = NextcloudSemanticAdapter(app, "georg")
+        await adapter.close()
+        app._session.adapter.close.assert_awaited_once_with()
+        app._session.adapter_dav.close.assert_awaited_once_with()
 
     async def test_file_find_resolves_an_exact_file_path_instead_of_listing_below_it(self):
         result = await self.adapter.dispatch(

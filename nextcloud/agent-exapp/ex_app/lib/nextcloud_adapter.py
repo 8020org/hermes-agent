@@ -253,6 +253,25 @@ class NextcloudSemanticAdapter:
         self.actor_uid = actor_uid
         self._caps: dict[str, Any] | None = None
 
+    async def close(self) -> None:
+        """Release both nc_py_api HTTP pools owned by this adapter.
+
+        ``AsyncNextcloudApp`` does not currently expose a public close method,
+        while each instance creates two niquests sessions.  The ExApp creates
+        one actor-bound client per request, so leaving either pool open
+        eventually exhausts the process file-descriptor limit.
+        """
+        session = getattr(self.nc, "_session", None)
+        closed: set[int] = set()
+        for name in ("adapter", "adapter_dav"):
+            client = getattr(session, name, None)
+            if client is None or id(client) in closed:
+                continue
+            closed.add(id(client))
+            close = getattr(client, "close", None)
+            if close is not None:
+                await close()
+
     async def dispatch(self, operation_name: str, arguments: Any) -> dict[str, Any]:
         operations = {**OPERATIONS, **PRIVATE_OPERATIONS}
         if operation_name not in operations:
@@ -1184,5 +1203,10 @@ async def create_actor_adapter(actor_uid: str) -> NextcloudSemanticAdapter:
     except ImportError as exc:  # pragma: no cover - image dependency failure
         raise AdapterError("adapter_unavailable", "nc_py_api is unavailable", status_code=503) from exc
     nc = AsyncNextcloudApp()
-    await nc.set_user(actor_uid)
-    return NextcloudSemanticAdapter(nc, actor_uid)
+    adapter = NextcloudSemanticAdapter(nc, actor_uid)
+    try:
+        await nc.set_user(actor_uid)
+    except Exception:
+        await adapter.close()
+        raise
+    return adapter

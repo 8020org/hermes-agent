@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import hashlib
 import hmac
@@ -20,6 +21,18 @@ from .nextcloud_adapter import AdapterError, create_actor_adapter
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def _actor_adapter(actor_uid: str):
+    adapter = await create_actor_adapter(actor_uid)
+    try:
+        yield adapter
+    finally:
+        try:
+            await adapter.close()
+        except Exception:
+            LOGGER.exception("failed to close actor-scoped Nextcloud adapter")
 
 try:
     from nc_py_api.ex_app import AppAPIAuthMiddleware, LogLvl, set_handlers
@@ -642,8 +655,8 @@ async def internal_nextcloud_capabilities(request: Request) -> JSONResponse:
             }
         )
     try:
-        adapter = await create_actor_adapter(probe_uid)
-        details = (await adapter.capabilities({}))["capabilities"]
+        async with _actor_adapter(probe_uid) as adapter:
+            details = (await adapter.capabilities({}))["capabilities"]
     except Exception:
         return JSONResponse(
             {"success": False, "error": {"code": "capability_probe_failed", "message": "Nextcloud capability probing failed."}},
@@ -695,8 +708,8 @@ async def internal_nextcloud(operation: str, request: Request) -> JSONResponse:
             status_code=400,
         )
     try:
-        adapter = await create_actor_adapter(actor_uid)
-        result = await adapter.dispatch(operation, arguments)
+        async with _actor_adapter(actor_uid) as adapter:
+            result = await adapter.dispatch(operation, arguments)
     except AdapterError as exc:
         body: dict[str, Any] = {"success": False, "error": {"code": exc.code, "message": exc.message}}
         if exc.details:
@@ -827,8 +840,8 @@ async def files_source_event(request: Request) -> JSONResponse:
         return JSONResponse({"accepted": False, "status": "source_scope_denied"}, status_code=403)
 
     try:
-        adapter = await create_actor_adapter(signed_uid)
-        node = await adapter.nc.files.by_id(node_ref["id"])
+        async with _actor_adapter(signed_uid) as adapter:
+            node = await adapter.nc.files.by_id(node_ref["id"])
     except Exception:
         return JSONResponse(
             {"accepted": False, "status": "source_lookup_failed"}, status_code=502
@@ -935,29 +948,29 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
     lookup_error: Exception | None = None
     try:
         database_id = int(message_match.group(1))
-        adapter = await create_actor_adapter(owner_uid)
     except Exception as exc:
         lookup_error = exc
-        adapter = None
-    if adapter is not None:
+    if lookup_error is None:
         # Mail's event is emitted at the edge of its cache transaction.  The
         # exact message route or Inbox listing can trail that event briefly.
         # Retry only this actor-bound read; never forward an unverified source.
-        for attempt, delay in enumerate((0.0, 0.25, 0.5, 1.0)):
-            if delay:
-                await asyncio.sleep(delay)
-            try:
-                native_message_id = await adapter.inbox_message_id(
-                    database_id
-                )
-                lookup_error = None
-            except Exception as exc:
-                lookup_error = exc
-                native_message_id = None
-            if native_message_id is not None:
-                break
-            if attempt == 3:
-                break
+        try:
+            async with _actor_adapter(owner_uid) as adapter:
+                for attempt, delay in enumerate((0.0, 0.25, 0.5, 1.0)):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    try:
+                        native_message_id = await adapter.inbox_message_id(
+                            database_id
+                        )
+                        lookup_error = None
+                    except Exception as exc:
+                        lookup_error = exc
+                        native_message_id = None
+                    if native_message_id is not None or attempt == 3:
+                        break
+        except Exception as exc:
+            lookup_error = exc
     if lookup_error is not None:
         return JSONResponse(
             {"accepted": False, "status": "source_lookup_failed"}, status_code=503
