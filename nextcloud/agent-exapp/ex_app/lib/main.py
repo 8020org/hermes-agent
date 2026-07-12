@@ -706,7 +706,7 @@ async def internal_nextcloud(operation: str, request: Request) -> JSONResponse:
     return JSONResponse({"success": True, "operation": operation, "result": result})
 
 
-_MAIL_EVENT_PATH_RE = re.compile(r"^/ocs/v2\.php/apps/mail/message/[1-9][0-9]*$")
+_MAIL_EVENT_PATH_RE = re.compile(r"^/ocs/v2\.php/apps/mail/message/([1-9][0-9]*)$")
 _MAIL_EVENT_REFERENCE_RE = re.compile(
     r"^nextcloud-mail:new-message:v1:[0-9a-f]{64}$"
 )
@@ -906,12 +906,17 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
         if isinstance(message_uri, str)
         else ""
     )
+    message_match = (
+        _MAIL_EVENT_PATH_RE.fullmatch(message_parts.path)
+        if message_parts is not None
+        else None
+    )
     if (
         message_parts is None
         or nextcloud_parts is None
         or message_parts.scheme != nextcloud_parts.scheme
         or message_parts.netloc != nextcloud_parts.netloc
-        or not _MAIL_EVENT_PATH_RE.fullmatch(message_parts.path)
+        or message_match is None
         or message_parts.query
         or message_parts.fragment
         or not isinstance(event_reference, str)
@@ -919,6 +924,17 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
         or not hmac.compare_digest(event_reference, expected_reference)
     ):
         return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+    try:
+        adapter = await create_actor_adapter(owner_uid)
+        is_inbox = await adapter.is_inbox_message(int(message_match.group(1)))
+    except Exception:
+        return JSONResponse(
+            {"accepted": False, "status": "source_lookup_failed"}, status_code=503
+        )
+    if not is_inbox:
+        return JSONResponse(
+            {"accepted": False, "status": "ignored_non_inbox"}, status_code=200
+        )
     source = {
         "kind": "nextcloud_mail_message",
         "message_uri": message_uri,

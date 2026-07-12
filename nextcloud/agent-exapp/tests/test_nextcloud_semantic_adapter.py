@@ -381,8 +381,11 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         missing = await main.mail_new_message_event(make_request(payload))
         self.assertEqual(missing.status_code, 401)
         forward = AsyncMock(return_value=(202, {"status": "accepted"}))
+        adapter = AsyncMock()
+        adapter.is_inbox_message.return_value = True
         with (
             patch.dict("os.environ", {"NEXTCLOUD_URL": "https://georghans.de"}),
+            patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)) as factory,
             patch.object(main, "_forward_source_event", forward),
         ):
             accepted = await main.mail_new_message_event(
@@ -391,6 +394,8 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         body = json.loads(accepted.body)
         self.assertEqual(accepted.status_code, 202)
         self.assertTrue(body["accepted"])
+        factory.assert_awaited_once_with("georg")
+        adapter.is_inbox_message.assert_awaited_once_with(42)
         forward.assert_awaited_once_with(
             event_type="mail",
             source={
@@ -407,6 +412,30 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
                 make_request(invalid, username="georg")
             )
         self.assertEqual(rejected.status_code, 400)
+
+    async def test_mail_event_ignores_exact_sent_row_without_forwarding(self):
+        message_uri = "https://georghans.de/ocs/v2.php/apps/mail/message/59"
+        payload = {
+            "message_uri": message_uri,
+            "event_reference": "nextcloud-mail:new-message:v1:"
+            + hashlib.sha256(message_uri.encode()).hexdigest(),
+        }
+        adapter = AsyncMock()
+        adapter.is_inbox_message.return_value = False
+        forward = AsyncMock()
+        with (
+            patch.dict("os.environ", {"NEXTCLOUD_URL": "https://georghans.de"}),
+            patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)) as factory,
+            patch.object(main, "_forward_source_event", forward),
+        ):
+            response = await main.mail_new_message_event(
+                make_request(payload, username="georg")
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.body)["status"], "ignored_non_inbox")
+        factory.assert_awaited_once_with("georg")
+        adapter.is_inbox_message.assert_awaited_once_with(59)
+        forward.assert_not_awaited()
 
     async def test_files_event_rejects_forged_uid_and_unconfigured_or_wrong_owner(self):
         payload = self.files_event_payload(uid="mallory")
@@ -563,6 +592,31 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["files"]), 1)
         self.assertEqual(result["files"][0]["file_id"], "42")
         self.assertEqual(result["files"][0]["path"], "/8020/example.txt")
+
+    async def test_source_helper_checks_exact_native_id_only_in_inbox(self):
+        self.nc.ocs = AsyncMock(side_effect=[
+            {"id": 9},
+            [{"id": 1}],
+            [
+                {"databaseId": 2, "specialRole": "drafts", "specialUse": ["drafts"]},
+                {"databaseId": 1, "specialRole": "inbox", "specialUse": ["inbox"]},
+                {"databaseId": 3, "specialRole": "sent", "specialUse": ["sent"]},
+            ],
+            [{"databaseId": 9}, {"databaseId": 8}],
+        ])
+        self.assertTrue(await self.adapter.is_inbox_message(9))
+        self.assertEqual(
+            self.nc.ocs.await_args_list[-1].args,
+            ("GET", "/ocs/v2.php/apps/mail/ocs/mailboxes/1/messages"),
+        )
+
+        self.nc.ocs = AsyncMock(side_effect=[
+            {"id": 59},
+            [{"id": 1}],
+            [{"databaseId": 1, "specialRole": "inbox", "specialUse": ["inbox"]}],
+            [{"databaseId": 58}],
+        ])
+        self.assertFalse(await self.adapter.is_inbox_message(59))
 
     async def test_file_read_honors_max_bytes_and_file_write_is_conditional(self):
         read = await self.adapter.dispatch("nc_file_read", {"file_id": "42", "max_bytes": 3})

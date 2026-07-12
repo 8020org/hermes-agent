@@ -607,6 +607,79 @@ class NextcloudSemanticAdapter:
             )
         return result
 
+    async def is_inbox_message(self, message_id: int) -> bool:
+        """Verify that an exact native Mail database row belongs to Inbox.
+
+        This is an ExApp source-authentication helper, deliberately absent from
+        ``OPERATIONS``: models must not be able to turn mailbox placement into
+        a claim.  Nextcloud Mail emits the same new-message event for Inbox and
+        Sent copies, while the event payload itself carries no mailbox id.
+        Therefore we resolve the signed actor's native accounts/mailboxes and
+        compare the exact database id with the newest Inbox rows.
+        """
+        if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id < 1:
+            raise AdapterError("invalid_arguments", "message_id must be a positive integer")
+
+        message = await self.nc.ocs(
+            "GET", f"/ocs/v2.php/apps/mail/message/{message_id}"
+        )
+        if not isinstance(message, dict) or message.get("id", message.get("databaseId")) != message_id:
+            raise AdapterError(
+                "source_not_found", "The native Mail message is unavailable", status_code=404
+            )
+
+        accounts = await self.nc.ocs("GET", "/ocs/v2.php/apps/mail/account/list")
+        if not isinstance(accounts, list):
+            raise AdapterError(
+                "source_lookup_failed", "Mail returned an invalid account list", status_code=502
+            )
+        inbox_count = 0
+        for account in accounts:
+            if not isinstance(account, dict) or not isinstance(account.get("id"), int):
+                continue
+            mailboxes = await self.nc.ocs(
+                "GET",
+                "/ocs/v2.php/apps/mail/ocs/mailboxes",
+                params={"accountId": account["id"]},
+            )
+            if not isinstance(mailboxes, list):
+                raise AdapterError(
+                    "source_lookup_failed", "Mail returned an invalid mailbox list", status_code=502
+                )
+            for mailbox in mailboxes:
+                if not isinstance(mailbox, dict) or not isinstance(mailbox.get("databaseId"), int):
+                    continue
+                roles = {
+                    str(role).lower()
+                    for role in (
+                        mailbox.get("specialRole"),
+                        *(mailbox.get("specialUse") or []),
+                    )
+                    if role
+                }
+                if "inbox" not in roles:
+                    continue
+                inbox_count += 1
+                messages = await self.nc.ocs(
+                    "GET",
+                    f"/ocs/v2.php/apps/mail/ocs/mailboxes/{mailbox['databaseId']}/messages",
+                    params={"limit": 100, "view": "singleton"},
+                )
+                if not isinstance(messages, list):
+                    raise AdapterError(
+                        "source_lookup_failed", "Mail returned an invalid Inbox listing", status_code=502
+                    )
+                if any(
+                    isinstance(item, dict) and item.get("databaseId") == message_id
+                    for item in messages
+                ):
+                    return True
+        if inbox_count == 0:
+            raise AdapterError(
+                "source_lookup_failed", "Mail did not expose a native Inbox", status_code=502
+            )
+        return False
+
     async def mail_attachment_save(self, args: dict[str, Any]) -> dict[str, Any]:
         message_ref = _require_type(args["message_ref"], str, "message_ref")
         match = re.fullmatch(r"mail:([1-9][0-9]*)", message_ref)
