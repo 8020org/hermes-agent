@@ -1981,6 +1981,29 @@ def test_ws_orphan_reap_disabled_when_grace_zero(monkeypatch):
     assert fired["timer"] is False
 
 
+def test_ws_orphan_reap_is_rearmed_when_detached_turn_becomes_idle(monkeypatch):
+    scheduled = []
+    monkeypatch.setattr(
+        server,
+        "_schedule_ws_orphan_reap",
+        lambda sid: scheduled.append(sid),
+    )
+
+    detached = _session(
+        transport=server._detached_ws_transport,
+        running=False,
+    )
+    server._schedule_ws_orphan_reap_if_detached("detached", detached)
+
+    detached["running"] = True
+    server._schedule_ws_orphan_reap_if_detached("running", detached)
+    detached["running"] = False
+    detached["transport"] = object()
+    server._schedule_ws_orphan_reap_if_detached("reattached", detached)
+
+    assert scheduled == ["detached"]
+
+
 def test_init_session_fires_reset_hook(monkeypatch):
     hooks = []
 

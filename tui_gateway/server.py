@@ -819,6 +819,18 @@ def _schedule_ws_orphan_reap(sid: str) -> None:
     timer.start()
 
 
+def _schedule_ws_orphan_reap_if_detached(sid: str, session: dict) -> None:
+    """Arm a fresh reap after an in-flight turn becomes idle.
+
+    A client may disconnect while ``running`` is true. The disconnect timer
+    intentionally spares that turn, but without this post-turn hook it never
+    gets another chance and the TUI/worker pair remains parked indefinitely.
+    Reattachment is still safe because the timer rechecks the live transport.
+    """
+    if _ws_session_is_orphaned(session):
+        _schedule_ws_orphan_reap(sid)
+
+
 def _close_sessions_for_transport(
     transport, *, end_reason: str = "ws_disconnect"
 ) -> tuple[int, int]:
@@ -9406,6 +9418,7 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                 session["last_active"] = time.time()
                 _clear_inflight_turn(session)
             _emit("session.info", sid, _session_info(agent, session))
+            _schedule_ws_orphan_reap_if_detached(sid, session)
 
         # A user prompt that arrived mid-turn (interrupt + queue) wins over
         # every auto follow-up below — drain it first and skip them this cycle;
