@@ -1192,7 +1192,24 @@ class NextcloudSemanticAdapter:
         link = _require_type(args.get("native_target", ""), str, "native_target")
         if link and (not link.startswith("/") or link.startswith("//") or _PATH_CONTROL_RE.search(link)):
             raise AdapterError("invalid_arguments", "link must be a local Nextcloud path")
-        notification_id = await self.nc.notifications.create(subject, message=message, link=link)
+        notification_link = link
+        if link:
+            nextcloud_url = os.environ.get("NEXTCLOUD_URL", "").rstrip("/")
+            if not nextcloud_url.startswith(("https://", "http://")):
+                raise AdapterError(
+                    "adapter_not_configured",
+                    "Nextcloud URL is unavailable",
+                    status_code=503,
+                )
+            # AppAPI's notifier performs a second parse pass after the 8020
+            # notifier.  Supplying an absolute native URL keeps that pass from
+            # replacing a valid absolute link with an invalid relative one.
+            notification_link = nextcloud_url + link
+        notification_id = await self.nc.notifications.create(
+            subject,
+            message=message,
+            link=notification_link,
+        )
         return {"notification_id": notification_id, "created": True}
 
 

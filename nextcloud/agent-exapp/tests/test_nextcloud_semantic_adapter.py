@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import sys
 import unittest
 from dataclasses import dataclass
@@ -1021,11 +1022,16 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.nc._session.adapter_dav.calls), 1)
 
     async def test_notification_accepts_only_local_native_target(self):
-        result = await self.adapter.dispatch(
-            "nc_notify",
-            {"kind": "completion", "subject": "Fertig", "message": "Erstellt", "native_target": "/index.php/f/42"},
-        )
+        with patch.dict(os.environ, {"NEXTCLOUD_URL": "https://cloud.example.test/"}):
+            result = await self.adapter.dispatch(
+                "nc_notify",
+                {"kind": "completion", "subject": "Fertig", "message": "Erstellt", "native_target": "/index.php/f/42"},
+            )
         self.assertEqual(result["notification_id"], "notification-1")
+        self.assertEqual(
+            self.nc.notifications.calls[-1],
+            ("Fertig", "Erstellt", "https://cloud.example.test/index.php/f/42"),
+        )
         with self.assertRaises(AdapterError):
             await self.adapter.dispatch(
                 "nc_notify",
