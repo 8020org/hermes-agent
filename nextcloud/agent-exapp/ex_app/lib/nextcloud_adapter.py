@@ -711,6 +711,90 @@ class NextcloudSemanticAdapter:
             )
         return None
 
+    async def sent_message_ref(self, account_id: int, message_id: str) -> str | None:
+        """Resolve an SMTP-accepted message to its native Mail Sent row.
+
+        ``MessageSentEvent`` is dispatched before Mail's send chain copies the
+        raw message to IMAP Sent and before that mailbox is synchronized into
+        Nextcloud's message cache. The ExApp retries this actor-bound helper at
+        the source boundary so Hermes receives a stable native authority.
+        """
+        if isinstance(account_id, bool) or not isinstance(account_id, int) or account_id < 1:
+            raise AdapterError("invalid_arguments", "account_id must be a positive integer")
+        if (
+            not isinstance(message_id, str)
+            or not message_id
+            or len(message_id) > 998
+            or any(ord(char) < 32 or ord(char) == 127 for char in message_id)
+        ):
+            raise AdapterError("invalid_arguments", "message_id is invalid")
+
+        mailboxes = await self.nc.ocs(
+            "GET",
+            "/ocs/v2.php/apps/mail/ocs/mailboxes",
+            params={"accountId": account_id},
+        )
+        sent = [] if not isinstance(mailboxes, list) else [
+            mailbox for mailbox in mailboxes
+            if isinstance(mailbox, dict)
+            and isinstance(mailbox.get("databaseId"), int)
+            and "sent" in {
+                str(role).lower()
+                for role in (
+                    mailbox.get("specialRole"),
+                    *(mailbox.get("specialUse") or []),
+                )
+                if role
+            }
+        ]
+        if len(sent) != 1:
+            raise AdapterError(
+                "source_lookup_failed",
+                "Mail did not expose exactly one native Sent mailbox",
+                status_code=502,
+            )
+        mailbox_id = sent[0]["databaseId"]
+
+        # Copy-to-Sent and cache synchronization are both native Mail work. A
+        # concurrent sync returns 409; the cached listing remains authoritative
+        # and the caller performs a bounded retry.
+        self.nc._session.init_adapter()
+        response = await self.nc._session.adapter.request(
+            "POST",
+            f"/index.php/apps/mail/api/mailboxes/{mailbox_id}/sync",
+            json={},
+            headers={"OCS-APIRequest": "true", "Accept": "application/json"},
+            allow_redirects=False,
+        )
+        if response.status_code not in {200, 409}:
+            raise AdapterError(
+                "source_lookup_failed",
+                "Mail could not synchronize the native Sent mailbox",
+                status_code=502,
+            )
+
+        messages = await self.nc.ocs(
+            "GET",
+            f"/ocs/v2.php/apps/mail/ocs/mailboxes/{mailbox_id}/messages",
+            params={"limit": 100, "view": "singleton"},
+        )
+        matches = [] if not isinstance(messages, list) else [
+            item for item in messages
+            if isinstance(item, dict)
+            and isinstance(item.get("databaseId"), int)
+            and item.get("messageId") == message_id
+        ]
+        stable_ids = {item["databaseId"] for item in matches}
+        if len(stable_ids) > 1:
+            raise AdapterError(
+                "source_lookup_failed",
+                "Mail exposed more than one Sent row for the Message-ID",
+                status_code=409,
+            )
+        if not stable_ids:
+            return None
+        return f"mail:{stable_ids.pop()}"
+
     async def mail_attachment_save(self, args: dict[str, Any]) -> dict[str, Any]:
         message_ref = _require_type(args["message_ref"], str, "message_ref")
         match = re.fullmatch(r"mail:([1-9][0-9]*)", message_ref)

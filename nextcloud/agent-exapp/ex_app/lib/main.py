@@ -1096,10 +1096,39 @@ async def mail_message_sent_event(request: Request) -> JSONResponse:
     if not hmac.compare_digest(event_reference, expected_reference):
         return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
 
+    sent_message_ref: str | None = None
+    lookup_error: Exception | None = None
+    # Mail emits MessageSentEvent after SMTP acceptance but immediately before
+    # its native CopySentMessageHandler. Resolve the actor's synchronized Sent
+    # row here so Hermes never has to infer a successful send from the edge
+    # event alone.
+    try:
+        async with _actor_adapter(owner_uid) as adapter:
+            for attempt, delay in enumerate((0.0, 0.25, 0.5, 1.0, 2.0)):
+                if delay:
+                    await asyncio.sleep(delay)
+                try:
+                    sent_message_ref = await adapter.sent_message_ref(
+                        int(account_id), message_id
+                    )
+                    lookup_error = None
+                except Exception as exc:
+                    lookup_error = exc
+                    sent_message_ref = None
+                if sent_message_ref is not None or attempt == 4:
+                    break
+    except Exception as exc:
+        lookup_error = exc
+    if lookup_error is not None or sent_message_ref is None:
+        return JSONResponse(
+            {"accepted": False, "status": "source_lookup_failed"}, status_code=503
+        )
+
     source = {
         "kind": "nextcloud_mail_sent",
         "account_id": account_id,
         "local_message_id": local_message_id,
+        "message_ref": sent_message_ref,
         "message_id": message_id,
         "subject": subject,
         "event_reference": event_reference,

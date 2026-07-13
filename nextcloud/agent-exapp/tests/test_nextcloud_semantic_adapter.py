@@ -511,8 +511,12 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wrong.status_code, 403)
 
         forward = AsyncMock(return_value=(202, {"status": "accepted"}))
+        adapter = AsyncMock()
+        adapter.sent_message_ref.side_effect = [None, "mail:123"]
         with (
             patch.dict("os.environ", owner_env),
+            patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)),
+            patch.object(main.asyncio, "sleep", AsyncMock()),
             patch.object(main, "_forward_source_event", forward),
         ):
             accepted = await main.mail_message_sent_event(
@@ -521,6 +525,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         body = json.loads(accepted.body)
         self.assertEqual(accepted.status_code, 202)
         self.assertTrue(body["accepted"])
+        self.assertEqual(adapter.sent_message_ref.await_count, 2)
         delivery_id = main._mail_sent_delivery_id(message_id)
         self.assertEqual(body["delivery_id"], delivery_id)
         forward.assert_awaited_once_with(
@@ -529,6 +534,7 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
                 "kind": "nextcloud_mail_sent",
                 "account_id": "7",
                 "local_message_id": "122",
+                "message_ref": "mail:123",
                 "message_id": message_id,
                 "subject": "Ihr Angebot V-20260710-A7K3",
                 "event_reference": payload["event_reference"],
@@ -556,8 +562,11 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rejected.status_code, 400)
 
         forward = AsyncMock(return_value=(200, {"status": "duplicate"}))
+        adapter = AsyncMock()
+        adapter.sent_message_ref.return_value = "mail:124"
         with (
             patch.dict("os.environ", owner_env),
+            patch.object(main, "create_actor_adapter", AsyncMock(return_value=adapter)),
             patch.object(main, "_forward_source_event", forward),
         ):
             duplicate = await main.mail_message_sent_event(
@@ -791,6 +800,37 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
             [{"databaseId": 58}],
         ])
         self.assertIsNone(await self.adapter.inbox_message_id(59))
+
+    async def test_source_helper_synchronizes_and_resolves_exact_sent_message(self):
+        self.nc.draft_payload = {
+            "subject": "Sent fixture",
+            "to": [{"email": "recipient@example.test"}],
+            "attachments": [],
+        }
+        self.nc.ocs = AsyncMock(side_effect=[
+            [
+                {"databaseId": 5, "specialRole": "drafts", "specialUse": ["drafts"]},
+                {"databaseId": 6, "specialRole": "sent", "specialUse": ["sent"]},
+            ],
+            [
+                {"databaseId": 82, "messageId": "<other@example.test>"},
+                {"databaseId": 83, "messageId": "<sent@example.test>"},
+            ],
+        ])
+
+        self.assertEqual(
+            await self.adapter.sent_message_ref(1, "<sent@example.test>"),
+            "mail:83",
+        )
+        method, path, _ = self.nc._session.calls[-1]
+        self.assertEqual(
+            (method, path),
+            ("POST", "/index.php/apps/mail/api/mailboxes/6/sync"),
+        )
+        self.assertEqual(
+            self.nc.ocs.await_args_list[-1].args,
+            ("GET", "/ocs/v2.php/apps/mail/ocs/mailboxes/6/messages"),
+        )
 
     async def test_file_read_honors_max_bytes_and_file_write_is_conditional(self):
         read = await self.adapter.dispatch("nc_file_read", {"file_id": "42", "max_bytes": 3})
