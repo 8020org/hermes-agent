@@ -172,6 +172,8 @@ class FakeSession:
 
     async def request(self, method, path, **kwargs):
         self.calls.append((method, path, kwargs))
+        if method == "GET" and "/ocs/v2.php/apps/mail/message/" in path and "/attachment/" in path:
+            return DavResponse(200, content=b"native-mail-attachment")
         if method == "POST" and "/api/mailboxes/" in path and path.endswith("/sync"):
             payload = self._owner.draft_payload
             attachments = [
@@ -867,6 +869,28 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         method, path, kwargs = self.nc._session.adapter_dav.calls[-1]
         self.assertEqual((method, path), ("PUT", "files/georg/8020/example.txt"))
         self.assertEqual(kwargs["headers"]["If-Match"], '"etag-1"')
+
+    async def test_mail_get_hashes_streamed_attachment_bytes_without_ocs_json_decode(self):
+        result = await self.adapter.dispatch(
+            "nc_mail_get",
+            {
+                "message_ref": "mail:9",
+                "include_body": False,
+                "include_thread": False,
+                "include_source": False,
+                "attachment_id": "1.2",
+            },
+        )
+
+        self.assertEqual(result["attachment"], {
+            "id": "1.2",
+            "size": len(b"native-mail-attachment"),
+            "sha256": hashlib.sha256(b"native-mail-attachment").hexdigest(),
+        })
+        method, path, kwargs = self.nc._session.calls[-1]
+        self.assertEqual(method, "GET")
+        self.assertEqual(path, "/ocs/v2.php/apps/mail/message/9/attachment/1.2")
+        self.assertEqual(kwargs["headers"]["Accept"], "application/octet-stream")
 
     async def test_file_move_preserves_file_id_and_mail_saves_one_attachment(self):
         target = "/8020/Buchhaltung/2026/Belege/example.txt"

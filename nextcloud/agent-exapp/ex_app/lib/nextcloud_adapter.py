@@ -659,9 +659,46 @@ class NextcloudSemanticAdapter:
             attachment_id = args.get("attachment_id")
             if not isinstance(attachment_id, str) or not _ATTACHMENT_ID_RE.fullmatch(attachment_id):
                 raise AdapterError("invalid_arguments", "attachment_id is invalid")
-            result["attachment"] = await self.nc.ocs(
-                "GET", f"{base}/attachment/{quote(attachment_id, safe='')}"
+            # Mail streams attachment bytes from this route; it is not an OCS
+            # JSON response.  Reading it through ``nc.ocs`` attempts JSON
+            # decoding and turns every valid attachment into a 502.
+            self.nc._session.init_adapter()
+            response = await self.nc._session.adapter.request(
+                "GET",
+                f"{base}/attachment/{quote(attachment_id, safe='')}",
+                headers={"OCS-APIRequest": "true", "Accept": "application/octet-stream"},
+                allow_redirects=False,
             )
+            if response.status_code != 200:
+                if response.status_code in {401, 403}:
+                    raise AdapterError(
+                        "permission_denied",
+                        "Nextcloud denied attachment reading",
+                        status_code=403,
+                    )
+                if response.status_code == 404:
+                    raise AdapterError(
+                        "source_not_found",
+                        "The native Mail attachment is unavailable",
+                        status_code=404,
+                    )
+                raise AdapterError(
+                    "nextcloud_error",
+                    "Nextcloud could not read the Mail attachment",
+                    status_code=502,
+                )
+            content = bytes(response.content)
+            if len(content) > 25 * 1024 * 1024:
+                raise AdapterError(
+                    "attachment_too_large",
+                    "The Mail attachment exceeds the 25 MiB verification limit",
+                    status_code=409,
+                )
+            result["attachment"] = {
+                "id": attachment_id,
+                "size": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+            }
         return result
 
     async def inbox_message_id(self, message_id: int) -> str | None:
