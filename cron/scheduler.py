@@ -238,7 +238,16 @@ _LEGACY_HOME_TARGET_ENV_VARS = {
     "QQBOT_HOME_CHANNEL": "QQ_HOME_CHANNEL",
 }
 
-from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run, claim_dispatch, heartbeat_run_claim
+from cron.jobs import (
+    advance_next_run,
+    claim_dispatch,
+    claim_job_for_fire,
+    get_due_jobs,
+    get_job,
+    heartbeat_run_claim,
+    mark_job_run,
+    save_job_output,
+)
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
 # response with this marker to suppress delivery.  Output is still saved
@@ -3107,24 +3116,18 @@ def run_job(
             _cron_timeout = 600.0
         _cron_inactivity_limit = _cron_timeout if _cron_timeout > 0 else None
         _POLL_INTERVAL = 5.0
-        # Keep the one-shot run_claim fresh while the run is alive (#62002):
+        # Keep the duration run_claim fresh while the run is alive (#62002):
         # the claim TTL is a dead-owner detector, but without a heartbeat a
         # run that legitimately outlives it (stream stall, laptop asleep
         # mid-run) is indistinguishable from a dead tick — another process
         # re-dispatches it and get_due_jobs stale-removes the job record out
         # from under the live run. Refreshing the claim from this monitor
         # keeps "expired claim" meaning "owner died".
-        _job_schedule = job.get("schedule")
-        _is_oneshot = (
-            isinstance(_job_schedule, dict) and _job_schedule.get("kind") == "once"
-        )
         _CLAIM_HEARTBEAT_SECONDS = 60.0
         _last_claim_heartbeat = time.monotonic()
 
         def _heartbeat_run_claim_if_due():
             nonlocal _last_claim_heartbeat
-            if not _is_oneshot:
-                return
             _mono = time.monotonic()
             if _mono - _last_claim_heartbeat < _CLAIM_HEARTBEAT_SECONDS:
                 return
@@ -3145,20 +3148,17 @@ def run_job(
         _inactivity_timeout = False
         try:
             if _cron_inactivity_limit is None:
-                # Unlimited — no inactivity watchdog, but a one-shot still
-                # needs its run_claim heartbeat, so poll instead of blocking.
-                if _is_oneshot:
-                    result = None
-                    while True:
-                        done, _ = concurrent.futures.wait(
-                            {_cron_future}, timeout=_POLL_INTERVAL,
-                        )
-                        if done:
-                            result = _cron_future.result()
-                            break
-                        _heartbeat_run_claim_if_due()
-                else:
-                    result = _cron_future.result()
+                # Unlimited — no inactivity watchdog, but the duration claim
+                # still needs its heartbeat, so poll instead of blocking.
+                result = None
+                while True:
+                    done, _ = concurrent.futures.wait(
+                        {_cron_future}, timeout=_POLL_INTERVAL,
+                    )
+                    if done:
+                        result = _cron_future.result()
+                        break
+                    _heartbeat_run_claim_if_due()
             else:
                 result = None
                 while True:
@@ -3596,6 +3596,28 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
 
     try:
         due_jobs = get_due_jobs()
+
+        # A recurring job returned by get_due_jobs is only a due snapshot. Win
+        # the same durable fire claim used by manual/external runs before
+        # dispatching it. This closes the race where `hermes cron run` and the
+        # built-in ticker both start the same recurring job. One-shots are
+        # already duration-claimed atomically by get_due_jobs itself.
+        claimed_jobs = []
+        for job in due_jobs:
+            schedule = job.get("schedule")
+            kind = schedule.get("kind") if isinstance(schedule, dict) else None
+            # Persisted jobs are normalized to schedule dictionaries. Keep
+            # legacy/test snapshots without that shape on their old path; the
+            # store repair layer will normalize real records on its next scan.
+            needs_fire_claim = kind in {"cron", "interval"}
+            if not needs_fire_claim or claim_job_for_fire(job["id"]):
+                claimed_jobs.append(get_job(job["id"]) or job)
+            else:
+                logger.info(
+                    "Job '%s' was claimed by another runner — skipping",
+                    job.get("name", job.get("id", "?")),
+                )
+        due_jobs = claimed_jobs
 
         if verbose and not due_jobs:
             logger.info("%s - No jobs due", _hermes_now().strftime('%H:%M:%S'))

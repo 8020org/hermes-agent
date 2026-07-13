@@ -638,6 +638,10 @@ def _execute_job_now(job: Dict[str, Any]) -> Dict[str, Any]:
                 reason = "Job is already being fired by the scheduler; not run again."
             return {"claimed": False, "success": False, "error": reason}
 
+        # The claim was persisted after the caller obtained its job snapshot.
+        # Refresh so the shared runner can heartbeat the duration claim.
+        job = get_job(job_id) or job
+
         # run_one_job records last_run_at/last_status via mark_job_run (which
         # also clears the fire claim) and returns True iff it processed the job.
         processed = run_one_job(job)

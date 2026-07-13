@@ -1724,6 +1724,17 @@ def claim_job_for_fire(job_id: str, *, claim_ttl_seconds: int = 300) -> bool:
             if not job.get("enabled", True) or job.get("state") == "paused":
                 return False
             now = _hermes_now()
+            existing_run_claim = job.get("run_claim")
+            if existing_run_claim:
+                try:
+                    claimed_at = _ensure_aware(
+                        datetime.fromisoformat(existing_run_claim["at"])
+                    )
+                    _age = (now - claimed_at).total_seconds()
+                    if 0 <= _age < claim_ttl_seconds:
+                        return False
+                except Exception:
+                    pass
             existing = job.get("fire_claim")
             if existing:
                 try:
@@ -1739,7 +1750,9 @@ def claim_job_for_fire(job_id: str, *, claim_ttl_seconds: int = 300) -> bool:
                         return False  # someone holds a fresh claim
                 except Exception:
                     pass  # malformed claim → overwrite
-            job["fire_claim"] = {"at": now.isoformat(), "by": _machine_id()}
+            claim = {"at": now.isoformat(), "by": _machine_id()}
+            job["fire_claim"] = claim
+            job["run_claim"] = claim
             kind = job.get("schedule", {}).get("kind")
             if kind in {"cron", "interval"}:
                 nxt = compute_next_run(job["schedule"], now.isoformat())

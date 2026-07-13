@@ -30,6 +30,56 @@ def test_claim_succeeds_once_then_blocks(temp_home):
     assert claim_job_for_fire(jid) is True
     assert claim_job_for_fire(jid) is False
     assert get_job(jid)["next_run_at"] != before
+    assert get_job(jid).get("run_claim") is not None
+
+
+def test_manual_claim_blocks_builtin_dispatch_claim(temp_home, monkeypatch):
+    """A manual recurring run and the built-in ticker share one fire claim."""
+    from datetime import datetime, timedelta, timezone
+    from cron.jobs import create_job, claim_job_for_fire, get_due_jobs, update_job
+
+    now = datetime(2026, 7, 13, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+    job = create_job(prompt="x", schedule="every 5m", name="manual-first")
+    update_job(job["id"], {"next_run_at": (now - timedelta(seconds=1)).isoformat()})
+
+    assert claim_job_for_fire(job["id"]) is True
+    assert claim_job_for_fire(job["id"]) is False
+
+
+def test_builtin_dispatch_claim_blocks_manual_run(temp_home, monkeypatch):
+    """The ticker's post-scan claim prevents a concurrent manual run."""
+    from datetime import datetime, timedelta, timezone
+    from cron.jobs import create_job, claim_job_for_fire, get_due_jobs, update_job
+
+    now = datetime(2026, 7, 13, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+    job = create_job(prompt="x", schedule="every 5m", name="ticker-first")
+    update_job(job["id"], {"next_run_at": (now - timedelta(seconds=1)).isoformat()})
+
+    due = get_due_jobs()
+    due_job = next(item for item in due if item["id"] == job["id"])
+    assert claim_job_for_fire(due_job["id"]) is True
+    assert claim_job_for_fire(job["id"]) is False
+
+
+def test_tick_skips_recurring_job_claimed_by_manual_run(temp_home, monkeypatch):
+    """The built-in ticker does not execute a normalized recurring snapshot
+    when a manual runner already owns its native fire claim."""
+    import cron.scheduler as scheduler
+
+    job = {
+        "id": "manual-owner",
+        "name": "manual-owner",
+        "schedule": {"kind": "interval", "interval_seconds": 300},
+    }
+    executed = []
+    monkeypatch.setattr(scheduler, "get_due_jobs", lambda: [job])
+    monkeypatch.setattr(scheduler, "claim_job_for_fire", lambda _jid: False)
+    monkeypatch.setattr(scheduler, "run_one_job", lambda item, **_kw: executed.append(item))
+
+    assert scheduler.tick(verbose=False) == 0
+    assert executed == []
 
 
 def test_claim_oneshot_cannot_be_double_claimed(temp_home):
