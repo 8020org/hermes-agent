@@ -11,7 +11,7 @@
         Later slices move the full Agent runtime, web UI, session adapter, and Nextcloud-aware tools
         behind this External App package so /apps/agent can be served by AppAPI/HaRP rather than a PHP proxy.
     ]]></description>
-    <version>0.2.27</version>
+    <version>0.2.28</version>
     <licence>MIT</licence>
     <author>8020</author>
     <namespace>AgentBackend</namespace>
@@ -24,7 +24,7 @@
         <docker-install>
             <registry>localhost</registry>
             <image>8020-agent-backend</image>
-            <image-tag>1774ec5426f8a433474ea2e6255bf0af47d32b16</image-tag>
+            <image-tag>d37e6b5e3e4ea3b96e4037df47ad8167aacae297</image-tag>
         </docker-install>
         <environment-variables>
             <variable>
