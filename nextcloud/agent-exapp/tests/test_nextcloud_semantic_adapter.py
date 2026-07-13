@@ -24,6 +24,7 @@ from ex_app.lib.nextcloud_adapter import (  # noqa: E402
     NextcloudSemanticAdapter,
     OPERATIONS,
     PRIVATE_OPERATIONS,
+    _validate_register_csv,
     create_actor_adapter,
 )
 from plugins.nextcloud_8020 import schemas  # noqa: E402
@@ -262,6 +263,25 @@ class SchemaParityTests(unittest.TestCase):
             self.assertFalse(parameters["additionalProperties"])
             self.assertEqual(OPERATIONS[name].allowed, frozenset(parameters["properties"]))
             self.assertEqual(OPERATIONS[name].required, frozenset(parameters.get("required", [])))
+
+
+class RegisterCsvGuardTests(unittest.TestCase):
+    HEADER = "beleg_id;richtung;quelle_typ;quelle_id;datei_id;datei_hash;belegnummer;belegdatum;faellig_am;partner;betrag_netto;steuersatz;steuerbetrag;betrag_brutto;waehrung;verarbeitung;zahlungsstatus;hinweis;korrigiert_von;korrigiert_am;aktualisiert_am"
+
+    def test_accepts_exact_register_width(self):
+        row = ";".join(["x"] * 21)
+        _validate_register_csv("/8020/Buchhaltung/2026/belege.csv", self.HEADER + "\n" + row + "\n")
+
+    def test_rejects_short_and_long_register_rows(self):
+        for width in (20, 22):
+            with self.subTest(width=width), self.assertRaisesRegex(AdapterError, "exact 21-column"):
+                _validate_register_csv(
+                    "/8020/Buchhaltung/2026/belege.csv",
+                    self.HEADER + "\n" + ";".join(["x"] * width) + "\n",
+                )
+
+    def test_non_register_writes_are_unchanged(self):
+        _validate_register_csv("/8020/notes.csv", "anything")
 
 
 class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):

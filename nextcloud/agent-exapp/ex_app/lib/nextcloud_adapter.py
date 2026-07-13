@@ -10,9 +10,11 @@ not part of this interface.
 from __future__ import annotations
 
 import base64
+import csv
 import dataclasses
 import hashlib
 import html
+import io
 import os
 import re
 from datetime import datetime, timezone
@@ -42,6 +44,39 @@ _OFFER_PDF_PATH_RE = re.compile(
     r"Dokumente/Angebot-(?P=case)\.pdf$"
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_REGISTER_CSV_SCHEMAS = {
+    "/8020/Buchhaltung/2026/belege.csv": (
+        "beleg_id", "richtung", "quelle_typ", "quelle_id", "datei_id", "datei_hash",
+        "belegnummer", "belegdatum", "faellig_am", "partner", "betrag_netto", "steuersatz",
+        "steuerbetrag", "betrag_brutto", "waehrung", "verarbeitung", "zahlungsstatus",
+        "hinweis", "korrigiert_von", "korrigiert_am", "aktualisiert_am",
+    ),
+    "/8020/Buchhaltung/2026/transaktionen.csv": (
+        "transaktion_id", "quelle_typ", "quelle_id", "konto_ref", "buchungsdatum", "wertstellung",
+        "richtung", "betrag", "waehrung", "gegenpartei", "gegenkonto", "end_to_end_id",
+        "verwendungszweck", "status", "aktualisiert_am",
+    ),
+    "/8020/Buchhaltung/2026/zuordnungen.csv": (
+        "beleg_id", "transaktion_id", "zugeordneter_betrag", "waehrung", "status",
+        "begruendung", "entschieden_von", "entschieden_am", "aktualisiert_am",
+    ),
+}
+
+
+def _validate_register_csv(path: str, content: str) -> None:
+    expected = _REGISTER_CSV_SCHEMAS.get(path)
+    if expected is None:
+        return
+    try:
+        rows = list(csv.reader(io.StringIO(content, newline=""), delimiter=";"))
+    except csv.Error as exc:
+        raise AdapterError("invalid_business_artifact", "The register CSV is malformed", status_code=409) from exc
+    if not rows or tuple(rows[0]) != expected or any(len(row) != len(expected) for row in rows[1:] if row):
+        raise AdapterError(
+            "invalid_business_artifact",
+            f"The register must use the exact {len(expected)}-column schema on every row",
+            status_code=409,
+        )
 
 
 class AdapterError(Exception):
@@ -440,6 +475,7 @@ class NextcloudSemanticAdapter:
     async def file_write(self, args: dict[str, Any]) -> dict[str, Any]:
         path = _safe_path(args["path"])
         content = _require_type(args["content"], str, "content")
+        _validate_register_csv(path, content)
         if len(content.encode("utf-8")) > 10 * 1024 * 1024:
             raise AdapterError("invalid_arguments", "content exceeds the 10 MiB adapter limit")
         if_match = args.get("if_match")
