@@ -23,6 +23,7 @@ from ex_app.lib.nextcloud_adapter import (  # noqa: E402
     NextcloudSemanticAdapter,
     OPERATIONS,
     PRIVATE_OPERATIONS,
+    create_actor_adapter,
 )
 from plugins.nextcloud_8020 import schemas  # noqa: E402
 
@@ -705,6 +706,33 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
             delivery_ids.append(forward.await_args.kwargs["delivery_id"])
         self.assertEqual(delivery_ids[0], delivery_ids[1])
         self.assertNotEqual(delivery_ids[1], delivery_ids[2])
+
+
+class ActorAdapterFactoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_materializes_and_verifies_actor_identity(self):
+        nc = Mock()
+        nc._session = None
+        nc.set_user = AsyncMock()
+        nc.ocs = AsyncMock(return_value={"id": "georg"})
+
+        fake_module = Mock(AsyncNextcloudApp=Mock(return_value=nc))
+        with patch.dict(sys.modules, {"nc_py_api": fake_module}):
+            adapter = await create_actor_adapter("georg")
+
+        nc.set_user.assert_awaited_once_with("georg")
+        nc.ocs.assert_awaited_once_with("GET", "/ocs/v1.php/cloud/user")
+        self.assertEqual(adapter.actor_uid, "georg")
+
+    async def test_rejects_identity_mismatch(self):
+        nc = Mock()
+        nc._session = None
+        nc.set_user = AsyncMock()
+        nc.ocs = AsyncMock(return_value={"id": "nextcloud"})
+
+        fake_module = Mock(AsyncNextcloudApp=Mock(return_value=nc))
+        with patch.dict(sys.modules, {"nc_py_api": fake_module}):
+            with self.assertRaisesRegex(AdapterError, "did not bind"):
+                await create_actor_adapter("georg")
 
 
 class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):

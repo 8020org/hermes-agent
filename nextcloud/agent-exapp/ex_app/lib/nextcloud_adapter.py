@@ -1206,6 +1206,18 @@ async def create_actor_adapter(actor_uid: str) -> NextcloudSemanticAdapter:
     adapter = NextcloudSemanticAdapter(nc, actor_uid)
     try:
         await nc.set_user(actor_uid)
+        # AppAPI keeps a cookie-backed PHP session in addition to signing each
+        # request with the impersonated user.  Materialize that user through
+        # the canonical identity endpoint before using APIs such as
+        # Notifications; otherwise a fresh ExApp session can retain AppAPI's
+        # internal ``nextcloud`` bootstrap identity for the first write.
+        identity = await nc.ocs("GET", "/ocs/v1.php/cloud/user")
+        if not isinstance(identity, dict) or identity.get("id") != actor_uid:
+            raise AdapterError(
+                "actor_binding_failed",
+                "Nextcloud did not bind the authenticated actor",
+                status_code=503,
+            )
     except Exception:
         await adapter.close()
         raise
