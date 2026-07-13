@@ -283,6 +283,18 @@ def _mail_delivery_id(database_id: int) -> str:
     return f"nextcloud-mail:database-id:v1:{database_id}"
 
 
+def _mail_sent_delivery_id(message_id: str) -> str:
+    if (
+        not isinstance(message_id, str)
+        or not message_id
+        or len(message_id) > 998
+        or any(ord(char) < 32 or ord(char) == 127 for char in message_id)
+    ):
+        raise ValueError("message_id must be a stable RFC Message-ID")
+    digest = hashlib.sha256(message_id.encode("utf-8")).hexdigest()
+    return f"nextcloud-mail:sent-message-id:v1:{digest}"
+
+
 async def _forward_source_event(
     *, event_type: str, source: dict[str, str], delivery_id: str
 ) -> tuple[int, dict[str, Any]]:
@@ -730,6 +742,9 @@ _MAIL_EVENT_PATH_RE = re.compile(r"^/ocs/v2\.php/apps/mail/message/([1-9][0-9]*)
 _MAIL_EVENT_REFERENCE_RE = re.compile(
     r"^nextcloud-mail:new-message:v1:[0-9a-f]{64}$"
 )
+_MAIL_SENT_EVENT_REFERENCE_RE = re.compile(
+    r"^nextcloud-mail:message-sent:v1:[0-9a-f]{64}$"
+)
 _FILES_EVENT_CLASSES = frozenset(
     {
         r"OCP\Files\Events\Node\NodeCreatedEvent",
@@ -1006,6 +1021,110 @@ async def mail_new_message_event(request: Request) -> JSONResponse:
             "accepted": True,
             "status": "duplicate" if duplicate else "accepted",
             "delivery_id": _mail_delivery_id(database_id),
+        },
+        status_code=200 if duplicate else 202,
+    )
+
+
+@APP.post("/events/mail/message-sent")
+async def mail_message_sent_event(request: Request) -> JSONResponse:
+    """Forward one successful native Mail send as a durable Hermes event.
+
+    The typed Nextcloud Mail event is the authority that SMTP accepted the
+    message. Its raw MIME Message-ID is stable across the later IMAP Sent copy,
+    allowing the workflow to resolve and validate the exact native Sent row.
+    """
+    owner_uid = _verified_nextcloud_uid(request)
+    automation_owner = _automation_owner_uid()
+    if not owner_uid:
+        return JSONResponse(
+            {"accepted": False, "status": "nextcloud_actor_required"}, status_code=401
+        )
+    if not _NEXTCLOUD_UID_RE.fullmatch(automation_owner):
+        return JSONResponse(
+            {"accepted": False, "status": "event_owner_not_configured"},
+            status_code=503,
+        )
+    if owner_uid != automation_owner:
+        return JSONResponse(
+            {"accepted": False, "status": "actor_mismatch"}, status_code=403
+        )
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+    expected_fields = {
+        "account_id",
+        "local_message_id",
+        "message_id",
+        "subject",
+        "event_reference",
+    }
+    if not isinstance(payload, dict) or set(payload) != expected_fields:
+        return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+
+    account_id = payload.get("account_id")
+    local_message_id = payload.get("local_message_id")
+    message_id = payload.get("message_id")
+    subject = payload.get("subject")
+    event_reference = payload.get("event_reference")
+    if (
+        not isinstance(account_id, str)
+        or not account_id.isdigit()
+        or int(account_id) < 1
+        or not isinstance(local_message_id, str)
+        or not local_message_id.isdigit()
+        or int(local_message_id) < 1
+        or not isinstance(message_id, str)
+        or not message_id
+        or len(message_id) > 998
+        or any(ord(char) < 32 or ord(char) == 127 for char in message_id)
+        or not isinstance(subject, str)
+        or not subject
+        or len(subject) > 998
+        or any(ord(char) < 32 or ord(char) == 127 for char in subject)
+        or not isinstance(event_reference, str)
+        or not _MAIL_SENT_EVENT_REFERENCE_RE.fullmatch(event_reference)
+    ):
+        return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+
+    reference_state = "\0".join((account_id, local_message_id, message_id))
+    expected_reference = (
+        "nextcloud-mail:message-sent:v1:"
+        + hashlib.sha256(reference_state.encode("utf-8")).hexdigest()
+    )
+    if not hmac.compare_digest(event_reference, expected_reference):
+        return JSONResponse({"accepted": False, "status": "invalid_event"}, status_code=400)
+
+    source = {
+        "kind": "nextcloud_mail_sent",
+        "account_id": account_id,
+        "local_message_id": local_message_id,
+        "message_id": message_id,
+        "subject": subject,
+        "event_reference": event_reference,
+    }
+    delivery_id = _mail_sent_delivery_id(message_id)
+    try:
+        upstream_status, upstream = await _forward_source_event(
+            event_type="mail", source=source, delivery_id=delivery_id
+        )
+    except Exception:
+        return JSONResponse(
+            {"accepted": False, "status": "event_forwarding_failed"},
+            status_code=503,
+        )
+    duplicate = upstream_status == 200 and upstream.get("status") == "duplicate"
+    if upstream_status == 200 and not duplicate:
+        return JSONResponse(
+            {"accepted": False, "status": "event_forwarding_rejected"},
+            status_code=502,
+        )
+    return JSONResponse(
+        {
+            "accepted": True,
+            "status": "duplicate" if duplicate else "accepted",
+            "delivery_id": delivery_id,
         },
         status_code=200 if duplicate else 202,
     )

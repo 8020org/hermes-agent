@@ -488,6 +488,82 @@ class RouteSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adapter.inbox_message_id.await_count, 3)
         forward.assert_awaited_once()
 
+    async def test_sent_mail_event_requires_owner_and_forwards_stable_reference(self):
+        message_id = "<offer-42@example.test>"
+        state = "\0".join(("7", "122", message_id))
+        payload = {
+            "account_id": "7",
+            "local_message_id": "122",
+            "message_id": message_id,
+            "subject": "Ihr Angebot V-20260710-A7K3",
+            "event_reference": "nextcloud-mail:message-sent:v1:"
+            + hashlib.sha256(state.encode()).hexdigest(),
+        }
+        owner_env = {"NEXTCLOUD_8020_AUTOMATION_OWNER": "georg"}
+        with patch.dict("os.environ", owner_env):
+            missing = await main.mail_message_sent_event(make_request(payload))
+            wrong = await main.mail_message_sent_event(
+                make_request(payload, username="other")
+            )
+        self.assertEqual(missing.status_code, 401)
+        self.assertEqual(wrong.status_code, 403)
+
+        forward = AsyncMock(return_value=(202, {"status": "accepted"}))
+        with (
+            patch.dict("os.environ", owner_env),
+            patch.object(main, "_forward_source_event", forward),
+        ):
+            accepted = await main.mail_message_sent_event(
+                make_request(payload, username="georg")
+            )
+        body = json.loads(accepted.body)
+        self.assertEqual(accepted.status_code, 202)
+        self.assertTrue(body["accepted"])
+        delivery_id = main._mail_sent_delivery_id(message_id)
+        self.assertEqual(body["delivery_id"], delivery_id)
+        forward.assert_awaited_once_with(
+            event_type="mail",
+            source={
+                "kind": "nextcloud_mail_sent",
+                "account_id": "7",
+                "local_message_id": "122",
+                "message_id": message_id,
+                "subject": "Ihr Angebot V-20260710-A7K3",
+                "event_reference": payload["event_reference"],
+            },
+            delivery_id=delivery_id,
+        )
+
+    async def test_sent_mail_event_rejects_tampering_and_reports_duplicate(self):
+        message_id = "<clarification-7@example.test>"
+        state = "\0".join(("7", "119", message_id))
+        payload = {
+            "account_id": "7",
+            "local_message_id": "119",
+            "message_id": message_id,
+            "subject": "Rückfrage",
+            "event_reference": "nextcloud-mail:message-sent:v1:"
+            + hashlib.sha256(state.encode()).hexdigest(),
+        }
+        owner_env = {"NEXTCLOUD_8020_AUTOMATION_OWNER": "georg"}
+        forged = dict(payload, subject="Rückfrage\nInjected")
+        with patch.dict("os.environ", owner_env):
+            rejected = await main.mail_message_sent_event(
+                make_request(forged, username="georg")
+            )
+        self.assertEqual(rejected.status_code, 400)
+
+        forward = AsyncMock(return_value=(200, {"status": "duplicate"}))
+        with (
+            patch.dict("os.environ", owner_env),
+            patch.object(main, "_forward_source_event", forward),
+        ):
+            duplicate = await main.mail_message_sent_event(
+                make_request(payload, username="georg")
+            )
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertEqual(json.loads(duplicate.body)["status"], "duplicate")
+
     async def test_files_event_rejects_forged_uid_and_unconfigured_or_wrong_owner(self):
         payload = self.files_event_payload(uid="mallory")
         with patch.dict("os.environ", {"NEXTCLOUD_8020_AUTOMATION_OWNER": "georg"}):
