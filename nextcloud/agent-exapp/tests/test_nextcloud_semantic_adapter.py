@@ -172,7 +172,7 @@ class FakeSession:
 
     async def request(self, method, path, **kwargs):
         self.calls.append((method, path, kwargs))
-        if method == "GET" and "/ocs/v2.php/apps/mail/message/" in path and "/attachment/" in path:
+        if method == "GET" and "/apps/mail/api/messages/" in path and "/attachment/" in path:
             return DavResponse(200, content=b"native-mail-attachment")
         if method == "POST" and "/api/mailboxes/" in path and path.endswith("/sync"):
             payload = self._owner.draft_payload
@@ -889,7 +889,7 @@ class ResourceOperationTests(unittest.IsolatedAsyncioTestCase):
         })
         method, path, kwargs = self.nc._session.calls[-1]
         self.assertEqual(method, "GET")
-        self.assertEqual(path, "/ocs/v2.php/apps/mail/message/9/attachment/1.2")
+        self.assertEqual(path, "/index.php/apps/mail/api/messages/9/attachment/1.2")
         self.assertEqual(kwargs["headers"]["Accept"], "application/octet-stream")
 
     async def test_file_move_preserves_file_id_and_mail_saves_one_attachment(self):

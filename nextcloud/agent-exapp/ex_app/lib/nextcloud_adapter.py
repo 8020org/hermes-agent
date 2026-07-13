@@ -665,7 +665,8 @@ class NextcloudSemanticAdapter:
             self.nc._session.init_adapter()
             response = await self.nc._session.adapter.request(
                 "GET",
-                f"{base}/attachment/{quote(attachment_id, safe='')}",
+                f"/index.php/apps/mail/api/messages/{message_id}/attachment/"
+                f"{quote(attachment_id, safe='')}",
                 headers={"OCS-APIRequest": "true", "Accept": "application/octet-stream"},
                 allow_redirects=False,
             )
