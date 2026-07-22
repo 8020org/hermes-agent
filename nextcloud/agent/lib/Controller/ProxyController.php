@@ -221,6 +221,11 @@ class ProxyController extends Controller {
         }
 
         $headers['X-Forwarded-Prefix'] = '/apps/agent';
+        $user = $this->userSession->getUser();
+        if ($user !== null) {
+            $headers['X-Nextcloud-User-Id'] = $user->getUID();
+            $headers['X-Nextcloud-Display-Name'] = $user->getDisplayName();
+        }
         return $headers;
     }
 
